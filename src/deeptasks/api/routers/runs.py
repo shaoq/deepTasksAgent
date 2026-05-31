@@ -1,72 +1,19 @@
 """API routes for run creation, detail, cancellation, approval, retry, and events."""
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
-from pydantic import BaseModel, Field
 
 from deeptasks.core.progress import ProgressCalculator
 from deeptasks.core.run_service import RunCreationError, RunService, RunStateError
+from deeptasks.schemas.orchestration import (
+    ApprovalRequest,
+    EventListResponse,
+    RetryRequest,
+    RunCreateRequest,
+    RunCreateResponse,
+    RunResponse,
+)
 
 router = APIRouter(prefix="/runs", tags=["runs"])
-
-
-class RunCreateRequest(BaseModel):
-    """Request body for creating runs from a plan."""
-
-    plan_id: str = Field(..., description="ID of the approved plan to run")
-
-
-class ApprovalRequest(BaseModel):
-    """Request body for approving or denying a paused execution."""
-
-    approved: bool = Field(..., description="Whether to approve the execution")
-    reason: str = Field(default="", description="Reason for approval or denial")
-
-
-class RetryRequest(BaseModel):
-    """Request body for retrying a failed step."""
-
-    executor_name: str = Field(default="default", description="Executor to use for retry")
-
-
-class RunResponse(BaseModel):
-    """API response for a run."""
-
-    id: str
-    plan_id: str | None = None
-    task_id: str | None = None
-    status: str
-    started_at: str | None = None
-    finished_at: str | None = None
-    created_at: str
-    steps: list[dict] = Field(default_factory=list)
-    progress: dict | None = None
-
-
-class RunListResponse(BaseModel):
-    """API response listing runs."""
-
-    plan_id: str
-    runs: list[dict]
-
-
-class RunCreateResponse(BaseModel):
-    """API response for run creation."""
-
-    run_id: str
-    plan_id: str
-    task_id: str | None = None
-    status: str
-    runs: list[dict]
-    primary_run_id: str | None = None
-    steps: list[dict] = Field(default_factory=list)
-    created_at: str
-
-
-class EventListResponse(BaseModel):
-    """API response for run events."""
-
-    run_id: str
-    events: list[dict]
 
 
 def _get_run_service(request: Request) -> RunService:

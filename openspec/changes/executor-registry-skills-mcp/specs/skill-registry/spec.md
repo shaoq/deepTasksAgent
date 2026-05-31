@@ -1,0 +1,29 @@
+## ADDED Requirements
+
+### Requirement: SKILL.md discovery
+The system SHALL discover Codex/Claude-style skills by scanning configured local skill directories for SKILL.md files.
+
+#### Scenario: Skill directory is scanned
+- **WHEN** skill reload is requested
+- **THEN** the system SHALL scan configured directories and register each valid SKILL.md file
+
+### Requirement: Skill metadata extraction
+The system SHALL extract skill name, description, capability tags, allowed tools, approval requirement, source path, and instruction body from SKILL.md files when available.
+
+#### Scenario: Skill has no frontmatter
+- **WHEN** a SKILL.md file does not include structured frontmatter
+- **THEN** the system SHALL use the parent directory name as the skill name and the markdown body as instructions
+
+### Requirement: Skill management API
+The system SHALL expose API endpoints to list registered skills, inspect skill metadata, and reload skills from configured directories.
+
+#### Scenario: Skill list includes load errors
+- **WHEN** a skill file cannot be parsed cleanly
+- **THEN** the skill management API SHALL expose the load error without crashing the service
+
+### Requirement: Runtime skill instructions
+The system SHALL provide normalized skill instructions to executors when a task selects a skill.
+
+#### Scenario: Skill executor prepares context
+- **WHEN** a task is assigned to a registered skill
+- **THEN** the executor SHALL receive the skill instructions and metadata needed to perform the task

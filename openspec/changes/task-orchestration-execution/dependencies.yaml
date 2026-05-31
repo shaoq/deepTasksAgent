@@ -1,0 +1,3 @@
+dependencies:
+  - intent-planning-service
+  - executor-registry-skills-mcp

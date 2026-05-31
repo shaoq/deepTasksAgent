@@ -1,0 +1,3 @@
+dependencies:
+  - core-service-foundation
+  - model-provider-config

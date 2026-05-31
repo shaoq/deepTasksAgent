@@ -1,0 +1,3 @@
+dependencies:
+  - task-orchestration-execution
+  - model-provider-config

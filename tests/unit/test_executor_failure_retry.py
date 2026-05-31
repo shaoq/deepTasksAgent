@@ -211,6 +211,89 @@ class TestExecutorResultNormalization:
         finally:
             await db.close()
 
+    async def test_skill_executor_persists_step_output(self) -> None:
+        """Skill execution should persist normalized step output evidence."""
+        db = Database(":memory:")
+        await db.initialize()
+        try:
+            import uuid
+            from datetime import datetime
+
+            seeded = await _seed_run(db, "running")
+            step_id = str(uuid.uuid4())
+            skill_id = str(uuid.uuid4())
+            now = datetime.now().isoformat()
+            await db.conn.execute(
+                """INSERT INTO steps
+                   (id, run_id, task_id, executor_type, executor_name, description,
+                    status, input, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    step_id,
+                    seeded["run_id"],
+                    seeded["task_id"],
+                    "skill",
+                    "review-skill",
+                    "Run skill",
+                    "running",
+                    "{}",
+                    now,
+                ),
+            )
+            await db.conn.execute(
+                """INSERT INTO skill_records
+                   (id, name, file_path, description, tags, instructions,
+                    allowed_tools, requires_approval, load_error, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    skill_id,
+                    "review-skill",
+                    "/tmp/review-skill/SKILL.md",
+                    "Review work",
+                    "[]",
+                    "# Review\n\nCheck the output.",
+                    "[]",
+                    0,
+                    None,
+                    now,
+                ),
+            )
+            await db.conn.commit()
+
+            policy = ExecutionPolicy()
+            registry = ExecutorRegistry(policy)
+            registry.register(
+                _make_executor_meta(
+                    name="review-skill",
+                    executor_type=ExecutorType.SKILL,
+                )
+            )
+
+            result = await ExecutionService(db, registry, policy).execute_step(
+                run_id=seeded["run_id"],
+                step_id=step_id,
+                executor_name="review-skill",
+                input_data={},
+            )
+
+            assert result.success is True
+            cursor = await db.conn.execute(
+                "SELECT status, output, error FROM steps WHERE id = ?",
+                (step_id,),
+            )
+            row = dict(await cursor.fetchone())
+            assert row["status"] == "completed"
+            assert row["error"] is None
+            assert "Check the output" in row["output"]
+
+            cursor = await db.conn.execute(
+                "SELECT count(*) AS count FROM events WHERE run_id = ? AND step_id = ? AND event_type = ?",
+                (seeded["run_id"], step_id, "completed"),
+            )
+            assert (await cursor.fetchone())["count"] == 1
+        finally:
+            await db.close()
+
 
 class TestRunCreationValidation:
     """Tests for run creation validation."""

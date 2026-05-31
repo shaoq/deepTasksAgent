@@ -46,6 +46,10 @@ class ExecutorMetadata(BaseModel):
     )
     validation_status: str = Field(default="unknown", description="Last validation result")
     validation_error: str | None = Field(default=None, description="Error from last validation")
+    execution_status: str = Field(
+        default="executable",
+        description="Runtime support status: executable, configured, unsupported, or blocked",
+    )
 
 
 class ExecutorAvailability(BaseModel):
@@ -71,6 +75,7 @@ class ExecutorResult(BaseModel):
     output: Any = Field(default=None, description="Primary output data")
     error: str | None = Field(default=None, description="Error message if execution failed")
     artifacts: list[dict[str, Any]] = Field(default_factory=list, description="Produced artifacts")
+    facts: list[dict[str, Any]] = Field(default_factory=list, description="Produced facts")
     metadata: dict[str, Any] = Field(
         default_factory=dict, description="Additional execution metadata"
     )

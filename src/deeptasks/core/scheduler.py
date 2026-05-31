@@ -7,7 +7,7 @@ tracks running tasks, and enforces a maximum parallelism limit.
 import json
 from datetime import datetime
 
-from deeptasks.schemas.enums import RunStatus, StepStatus, TaskStatus
+from deeptasks.schemas.enums import EventType, RunStatus, StepStatus, TaskStatus
 from deeptasks.storage.database import Database
 from deeptasks.storage.event_store import SQLiteEventStore
 
@@ -68,6 +68,34 @@ class DAGScheduler:
 
         return ready
 
+    async def get_ready_steps(self, run_id: str) -> list[dict]:
+        """Return pending steps whose dependency steps are completed."""
+        cursor = await self._db.conn.execute(
+            """SELECT s.*, t.plan_id, t.dependencies
+               FROM steps s
+               JOIN tasks t ON t.id = s.task_id
+               WHERE s.run_id = ?
+               ORDER BY t.sort_order, s.created_at""",
+            (run_id,),
+        )
+        rows = await cursor.fetchall()
+        steps = [dict(row) for row in rows]
+        if not steps:
+            return []
+
+        step_by_task_id = {step["task_id"]: step for step in steps}
+        ready: list[dict] = []
+        for step in steps:
+            if step.get("status") != StepStatus.PENDING.value:
+                continue
+            dependency_task_ids = await self._dependency_task_ids(step)
+            if all(
+                step_by_task_id.get(task_id, {}).get("status") == StepStatus.COMPLETED.value
+                for task_id in dependency_task_ids
+            ):
+                ready.append(step)
+        return ready
+
     async def get_running_count(self, plan_id: str) -> int:
         """Count currently running tasks for a plan."""
         cursor = await self._db.conn.execute(
@@ -77,6 +105,58 @@ class DAGScheduler:
         )
         row = await cursor.fetchone()
         return dict(row)["cnt"] if row else 0
+
+    async def get_running_step_count(self, run_id: str) -> int:
+        """Count currently running steps for a run."""
+        cursor = await self._db.conn.execute(
+            "SELECT COUNT(*) as cnt FROM steps WHERE run_id = ? AND status = ?",
+            (run_id, StepStatus.RUNNING.value),
+        )
+        row = await cursor.fetchone()
+        return dict(row)["cnt"] if row else 0
+
+    async def schedule_ready_steps(self, run_id: str, executor_name: str = "default") -> list[dict]:
+        """Mark dependency-ready pending steps as running within parallelism limits."""
+        running = await self.get_running_step_count(run_id)
+        available_slots = self._max_parallelism - running
+        if available_slots <= 0:
+            return []
+
+        ready = await self.get_ready_steps(run_id)
+        to_schedule = ready[:available_slots]
+        if not to_schedule:
+            return []
+
+        now = datetime.now().isoformat()
+        scheduled: list[dict] = []
+        for step in to_schedule:
+            await self._db.conn.execute(
+                """UPDATE steps
+                   SET status = ?, started_at = COALESCE(started_at, ?), executor_name = ?
+                   WHERE id = ?""",
+                (StepStatus.RUNNING.value, now, executor_name, step["id"]),
+            )
+            await self._event_store.append(
+                run_id=run_id,
+                event_type=EventType.PROGRESS.value,
+                payload={
+                    "message": "Step scheduled",
+                    "task_id": step["task_id"],
+                    "step_id": step["id"],
+                },
+                step_id=step["id"],
+            )
+            scheduled.append(
+                {
+                    "run_id": run_id,
+                    "task_id": step["task_id"],
+                    "step_id": step["id"],
+                    "status": StepStatus.RUNNING.value,
+                }
+            )
+
+        await self._db.conn.commit()
+        return scheduled
 
     async def schedule_next(
         self,
@@ -226,6 +306,80 @@ class DAGScheduler:
         result["status"] = task_status
         result["updated_at"] = now
         return result
+
+    async def complete_step(
+        self,
+        run_id: str,
+        step_id: str,
+        success: bool,
+        error: str | None = None,
+    ) -> dict | None:
+        """Mark a step and its task as completed or failed."""
+        now = datetime.now().isoformat()
+        step_status = StepStatus.COMPLETED.value if success else StepStatus.FAILED.value
+        task_status = TaskStatus.COMPLETED.value if success else TaskStatus.FAILED.value
+
+        cursor = await self._db.conn.execute("SELECT * FROM steps WHERE id = ?", (step_id,))
+        step_row = await cursor.fetchone()
+        if not step_row:
+            return None
+        step = dict(step_row)
+
+        await self._db.conn.execute(
+            "UPDATE steps SET status = ?, finished_at = ?, error = ? WHERE id = ?",
+            (step_status, now, error, step_id),
+        )
+        if step.get("task_id"):
+            await self._db.conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                (task_status, now, step["task_id"]),
+            )
+
+        event_type = "completed" if success else "failed"
+        payload: dict = {"task_id": step.get("task_id"), "step_id": step_id}
+        if error:
+            payload["error"] = error
+
+        await self._event_store.append(
+            run_id=run_id,
+            event_type=event_type,
+            payload=payload,
+            step_id=step_id,
+        )
+        await self._db.conn.commit()
+
+        step["status"] = step_status
+        step["finished_at"] = now
+        step["error"] = error
+        return step
+
+    async def is_run_complete(self, run_id: str) -> bool:
+        """Check whether every step in a run is terminal."""
+        cursor = await self._db.conn.execute("SELECT status FROM steps WHERE run_id = ?", (run_id,))
+        rows = await cursor.fetchall()
+        if not rows:
+            return False
+        terminal = {
+            StepStatus.COMPLETED.value,
+            StepStatus.FAILED.value,
+            StepStatus.SKIPPED.value,
+            StepStatus.CANCELLED.value,
+        }
+        return all(dict(row)["status"] in terminal for row in rows)
+
+    async def _dependency_task_ids(self, step: dict) -> list[str]:
+        """Return task IDs this step depends on."""
+        cursor = await self._db.conn.execute(
+            "SELECT from_task_id FROM task_dependencies WHERE to_task_id = ?",
+            (step["task_id"],),
+        )
+        rows = await cursor.fetchall()
+        if rows:
+            return [dict(row)["from_task_id"] for row in rows]
+
+        deps_raw = step.get("dependencies", "[]")
+        deps = json.loads(deps_raw) if isinstance(deps_raw, str) else deps_raw
+        return deps or []
 
     async def is_plan_complete(self, plan_id: str) -> bool:
         """Check whether all tasks in a plan have terminal statuses."""

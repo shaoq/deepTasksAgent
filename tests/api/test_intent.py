@@ -237,6 +237,10 @@ class TestPlanCreationAPI:
         assert data["status"] == "draft"
         assert data["approved"] is False
         assert data["task_nodes"][1]["dependencies"] == ["task_1"]
+        assert data["task_nodes"][0]["task_type"] == "implementation"
+        assert data["task_nodes"][0]["expected_outputs"] == ["Project directory structure"]
+        assert data["task_nodes"][0]["acceptance_criteria"][0]["description"] == "Directory exists"
+        assert data["dependencies"] == [{"from_task_id": "task_1", "to_task_id": "task_2"}]
 
     @patch("deeptasks.core.planning_service.ModelProviderFactory.get_default_model")
     async def test_create_plan_with_intent_analysis(
@@ -289,6 +293,9 @@ class TestPlanRetrievalAPI:
         data = get_response.json()
         assert data["id"] == plan_id
         assert data["title"] == "Create Python Project"
+        assert data["original_input"] == "create a project"
+        assert data["assumptions"] == ["Python 3.11+ is available"]
+        assert data["dependencies"] == [{"from_task_id": "task_1", "to_task_id": "task_2"}]
 
     async def test_get_nonexistent_plan_returns_404(self, client: AsyncClient) -> None:
         response = await client.get("/plans/nonexistent")

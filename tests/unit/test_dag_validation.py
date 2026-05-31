@@ -175,6 +175,23 @@ class TestDAGValidation:
         with pytest.raises(DAGValidationError, match="cycle"):
             PlanningService.validate_dag(plan)
 
+    def test_mismatched_dependency_edges_raise(self) -> None:
+        plan = GeneratedPlan(
+            title="Mismatch",
+            task_nodes=[_make_node("a"), _make_node("b", ["a"])],
+            dependencies=[],
+        )
+        # Empty explicit edges are allowed and derived from task node dependencies.
+        PlanningService.validate_dag(plan)
+
+        mismatched = GeneratedPlan(
+            title="Mismatch",
+            task_nodes=[_make_node("a"), _make_node("b", ["a"])],
+            dependencies=[DependencyEdge(from_task_id="b", to_task_id="a")],
+        )
+        with pytest.raises(DAGValidationError, match="do not match"):
+            PlanningService.validate_dag(mismatched)
+
 
 class TestPlanningServicePersistence:
     """Tests for plan persistence through the database."""
@@ -204,6 +221,79 @@ class TestPlanningServicePersistence:
             assert retrieved is not None
             assert retrieved["title"] == "Test Plan"
             assert len(retrieved["tasks"]) == 2
+        finally:
+            await db.close()
+
+    async def test_persist_and_retrieve_complete_plan_contract(self) -> None:
+        db = Database(":memory:")
+        await db.initialize()
+        try:
+            svc = PlanningService(db)
+
+            plan = GeneratedPlan(
+                title="Rich Plan",
+                description="A complete plan",
+                task_nodes=[
+                    TaskNode(
+                        id="design",
+                        title="Design",
+                        description="Create design",
+                        task_type="planning",
+                        executor_hint={
+                            "executor_type": "llm",
+                            "name": "planner",
+                            "capabilities": ["planning"],
+                            "reason": "Needs structured thinking",
+                        },
+                        inputs={"brief": "Build it"},
+                        expected_outputs=["design.md"],
+                        acceptance_criteria=[
+                            {
+                                "description": "Design is reviewed",
+                                "validation_method": "manual",
+                            }
+                        ],
+                    ),
+                    TaskNode(
+                        id="implement",
+                        title="Implement",
+                        dependencies=["design"],
+                        expected_outputs=["code"],
+                    ),
+                ],
+                dependencies=[DependencyEdge(from_task_id="design", to_task_id="implement")],
+                assumptions=["Local workspace is available"],
+                risk={"level": "low", "indicators": [], "details": []},
+            )
+
+            result = await svc.persist_plan(
+                plan,
+                original_input="Build the feature",
+                intent_analysis={"category": "taskable", "confidence": 0.9},
+            )
+            retrieved = await svc.get_plan(result["plan_id"])
+
+            assert retrieved is not None
+            assert retrieved["original_input"] == "Build the feature"
+            assert retrieved["intent_analysis"]["confidence"] == 0.9
+            assert retrieved["assumptions"] == ["Local workspace is available"]
+            assert retrieved["risk"]["level"] == "low"
+            assert retrieved["dependencies"] == [
+                {
+                    "from_task_id": "design",
+                    "to_task_id": "implement",
+                    "from_db_task_id": result["task_ids"]["design"],
+                    "to_db_task_id": result["task_ids"]["implement"],
+                }
+            ]
+
+            design_task = retrieved["tasks"][0]
+            assert design_task["node_id"] == "design"
+            assert design_task["task_type"] == "planning"
+            assert design_task["executor_hint"]["name"] == "planner"
+            assert design_task["inputs"] == {"brief": "Build it"}
+            assert design_task["expected_outputs"] == ["design.md"]
+            assert design_task["acceptance_criteria"][0]["description"] == "Design is reviewed"
         finally:
             await db.close()
 

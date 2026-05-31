@@ -96,9 +96,13 @@ class PlanResponse(BaseModel):
     status: PlanStatus = PlanStatus.DRAFT
     original_input: str = ""
     intent_analysis: dict[str, Any] | None = None
+    assumptions: list[str] = Field(default_factory=list)
+    risk: RiskMetadata = Field(default_factory=RiskMetadata)
     task_nodes: list[TaskNode] = Field(default_factory=list)
     dependencies: list[DependencyEdge] = Field(default_factory=list)
     approved: bool = False
+    approval_notes: str = ""
+    approved_at: str | None = None
     tags: list[str] = Field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""

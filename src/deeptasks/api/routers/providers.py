@@ -8,6 +8,8 @@ from fastapi import APIRouter, HTTPException, Request
 from deeptasks.schemas.provider import (
     ProviderCreate,
     ProviderResponse,
+    ProviderRole,
+    ProviderRoleAssignment,
     ProviderUpdate,
 )
 
@@ -54,6 +56,39 @@ async def create_provider(request: Request, data: ProviderCreate) -> ProviderRes
     svc = _get_service(request)
     provider = await svc.create(data)
     return _to_response(provider)
+
+
+@router.get("/defaults/", response_model=list[ProviderRoleAssignment])
+async def list_provider_defaults(request: Request) -> list[ProviderRoleAssignment]:
+    """List provider defaults by role."""
+    svc = _get_service(request)
+    return await svc.list_role_defaults()
+
+
+@router.get("/defaults/{role}", response_model=ProviderRoleAssignment)
+async def get_provider_default(request: Request, role: ProviderRole) -> ProviderRoleAssignment:
+    """Get the configured provider default for a role."""
+    svc = _get_service(request)
+    provider = await svc.get_default_for_role(role)
+    if not provider:
+        raise HTTPException(status_code=404, detail="Provider default not found")
+    return ProviderRoleAssignment(role=role, provider_id=provider.id)
+
+
+@router.put("/defaults/{role}", response_model=ProviderRoleAssignment)
+async def set_provider_default(
+    request: Request,
+    role: ProviderRole,
+    data: ProviderRoleAssignment,
+) -> ProviderRoleAssignment:
+    """Assign a provider default for a role."""
+    if data.role != role:
+        raise HTTPException(status_code=422, detail="Role in path and body must match")
+    svc = _get_service(request)
+    try:
+        return await svc.set_default_for_role(role, data.provider_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/{provider_id}", response_model=ProviderResponse)

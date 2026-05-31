@@ -56,12 +56,17 @@ class ModelProviderFactory:
         Raises:
             RuntimeError: If no enabled provider is found for the role.
         """
+        assigned = await self._service.get_default_for_role(role)
+        if assigned:
+            if not assigned.enabled:
+                raise RuntimeError(f"Default provider for role {role.value} is disabled")
+            api_key = resolve_secret(f"${{{assigned.api_key_env}}}")
+            return self._build_adapter(assigned, api_key)
+
         providers = await self._service.list_all()
         enabled = [p for p in providers if p.enabled]
         if not enabled:
             raise RuntimeError("No enabled providers available")
-
-        # Simple default: first enabled provider
         provider = enabled[0]
         api_key = resolve_secret(f"${{{provider.api_key_env}}}")
         return self._build_adapter(provider, api_key)

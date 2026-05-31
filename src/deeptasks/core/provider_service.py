@@ -6,8 +6,15 @@ from datetime import datetime
 from typing import Any
 
 from deeptasks.core.secrets import resolve_secret
-from deeptasks.schemas.provider import Provider, ProviderCreate, ProviderUpdate
+from deeptasks.schemas.provider import (
+    Provider,
+    ProviderCreate,
+    ProviderRole,
+    ProviderRoleAssignment,
+    ProviderUpdate,
+)
 from deeptasks.storage.database import Database
+from deeptasks.storage.repositories import ProviderRepository
 
 
 class ProviderService:
@@ -15,6 +22,7 @@ class ProviderService:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+        self._roles = ProviderRepository(db)
 
     async def create(self, data: ProviderCreate) -> Provider:
         """Create a new provider configuration."""
@@ -164,6 +172,33 @@ class ProviderService:
         if not provider:
             raise RuntimeError(f"Provider {provider_id} not found")
         return resolve_secret(f"${{{provider.api_key_env}}}")
+
+    async def set_default_for_role(
+        self, role: ProviderRole, provider_id: str
+    ) -> ProviderRoleAssignment:
+        """Assign a provider as the default for a role."""
+        provider = await self.get(provider_id)
+        if not provider:
+            raise RuntimeError(f"Provider {provider_id} not found")
+        now = datetime.now().isoformat()
+        await self._roles.set_role_default(role.value, provider_id, now)
+        await self._db.conn.commit()
+        return ProviderRoleAssignment(role=role, provider_id=provider_id)
+
+    async def get_default_for_role(self, role: ProviderRole) -> Provider | None:
+        """Return the provider assigned to a role, if any."""
+        assignment = await self._roles.get_role_default(role.value)
+        if not assignment:
+            return None
+        return await self.get(assignment["provider_id"])
+
+    async def list_role_defaults(self) -> list[ProviderRoleAssignment]:
+        """List all provider role assignments."""
+        rows = await self._roles.list_role_defaults()
+        return [
+            ProviderRoleAssignment(role=ProviderRole(row["role"]), provider_id=row["provider_id"])
+            for row in rows
+        ]
 
     @staticmethod
     def _row_to_provider(row: object) -> Provider:

@@ -201,6 +201,89 @@ class TestParallelismLimits:
         finally:
             await db.close()
 
+
+class TestStepScheduling:
+    """Tests for run step dependency scheduling."""
+
+    async def test_ready_steps_no_dependencies(self) -> None:
+        db = Database(":memory:")
+        await db.initialize()
+        try:
+            plan_id = await _seed_plan_with_tasks(
+                db,
+                [
+                    {"id": "t1", "dependencies": []},
+                    {"id": "t2", "dependencies": []},
+                ],
+            )
+            now = "2026-05-31T00:00:00"
+            await db.conn.execute(
+                """INSERT INTO runs (id, plan_id, task_id, status, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                ("run-1", plan_id, "t1", "queued", now),
+            )
+            for task_id in ("t1", "t2"):
+                await db.conn.execute(
+                    """INSERT INTO steps
+                       (id, run_id, task_id, executor_type, description, status, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (f"step-{task_id}", "run-1", task_id, "default", task_id, "pending", now),
+                )
+            await db.conn.commit()
+
+            scheduler = DAGScheduler(db)
+            ready = await scheduler.get_ready_steps("run-1")
+            assert {step["task_id"] for step in ready} == {"t1", "t2"}
+        finally:
+            await db.close()
+
+    async def test_dependent_step_waits_for_completed_dependency(self) -> None:
+        db = Database(":memory:")
+        await db.initialize()
+        try:
+            plan_id = await _seed_plan_with_tasks(
+                db,
+                [
+                    {"id": "t1", "dependencies": []},
+                    {"id": "t2", "dependencies": ["t1"]},
+                ],
+            )
+            now = "2026-05-31T00:00:00"
+            await db.conn.execute(
+                """INSERT INTO task_dependencies
+                   (id, plan_id, from_task_id, to_task_id, from_node_id, to_node_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                ("dep-1", plan_id, "t1", "t2", "t1", "t2", now),
+            )
+            await db.conn.execute(
+                """INSERT INTO runs (id, plan_id, task_id, status, created_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                ("run-1", plan_id, "t1", "running", now),
+            )
+            await db.conn.execute(
+                """INSERT INTO steps
+                   (id, run_id, task_id, executor_type, description, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                ("step-t1", "run-1", "t1", "default", "t1", "running", now),
+            )
+            await db.conn.execute(
+                """INSERT INTO steps
+                   (id, run_id, task_id, executor_type, description, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                ("step-t2", "run-1", "t2", "default", "t2", "pending", now),
+            )
+            await db.conn.commit()
+
+            scheduler = DAGScheduler(db)
+            ready = await scheduler.get_ready_steps("run-1")
+            assert [step["task_id"] for step in ready] == []
+
+            await scheduler.complete_step("run-1", "step-t1", success=True)
+            ready = await scheduler.get_ready_steps("run-1")
+            assert [step["task_id"] for step in ready] == ["t2"]
+        finally:
+            await db.close()
+
     async def test_parallelism_2_schedules_two(self) -> None:
         """With parallelism=2, up to two tasks should be scheduled."""
         db = Database(":memory:")

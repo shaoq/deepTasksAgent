@@ -4,6 +4,8 @@ Integrates the executor registry, execution policy, and executor adapters
 to provide policy-checked task execution with approval pause/resume support.
 """
 
+import json
+import uuid
 from datetime import datetime
 
 from deeptasks.core.executor_registry import ExecutorRegistry
@@ -74,12 +76,22 @@ class ExecutionService:
             await self._emitter.emit_approval_requested(
                 run_id, step_id, availability.approval_reasons
             )
+            await self._db.conn.execute(
+                "UPDATE steps SET status = ?, approval_status = ? WHERE id = ?",
+                (StepStatus.PAUSED.value, "requested", step_id),
+            )
+            await self._db.conn.execute(
+                "UPDATE runs SET status = ? WHERE id = ?",
+                (RunStatus.PAUSED.value, run_id),
+            )
+            await self._db.conn.commit()
             raise ApprovalRequiredError(run_id, step_id, availability.approval_reasons)
 
         executor_meta = availability.metadata
         result = await self._invoke_executor(
             executor_meta.executor_type.value, executor_name, input_data
         )
+        await self._persist_result(run_id, step_id, result)
         return result
 
     async def approve_and_execute(
@@ -103,11 +115,22 @@ class ExecutionService:
             ExecutorResult from the executor.
         """
         await self._emitter.emit_approval_granted(run_id, step_id)
+        await self._db.conn.execute(
+            "UPDATE steps SET status = ?, approval_status = ? WHERE id = ?",
+            (StepStatus.RUNNING.value, "approved", step_id),
+        )
+        await self._db.conn.execute(
+            "UPDATE runs SET status = ? WHERE id = ?",
+            (RunStatus.RUNNING.value, run_id),
+        )
+        await self._db.conn.commit()
 
         executor_meta = self._registry.get(executor_name)
         executor_type = executor_meta.executor_type.value if executor_meta else "unknown"
 
-        return await self._invoke_executor(executor_type, executor_name, input_data)
+        result = await self._invoke_executor(executor_type, executor_name, input_data)
+        await self._persist_result(run_id, step_id, result)
+        return result
 
     async def deny_approval(
         self,
@@ -148,7 +171,7 @@ class ExecutionService:
         and invokes the appropriate adapter.
         """
         if executor_type == "llm":
-            from deeptasks.core.executors import LLMExecutorAdapter
+            from deeptasks.core.execution_adapters import LLMExecutorAdapter
             from deeptasks.integrations.factory import ModelProviderFactory
 
             factory = ModelProviderFactory(self._db)
@@ -161,10 +184,100 @@ class ExecutionService:
             adapter = DeepAgentAdapter(self._db)
             return await adapter.execute(input_data, self._policy)
 
-        # For tool, mcp, skill, or unknown types, return a placeholder result
+        if executor_type == "skill":
+            skill_name = input_data.get("skill_name") or executor_name
+            from deeptasks.core.skill_service import SkillService
+
+            skill = await SkillService(self._db).get_skill_by_name(skill_name)
+            if not skill or skill.get("load_error"):
+                return ExecutorResult(
+                    executor_name=executor_name,
+                    success=False,
+                    error=f"Skill '{skill_name}' is not available",
+                    metadata={"executor_type": executor_type, "skill_name": skill_name},
+                )
+            return ExecutorResult(
+                executor_name=executor_name,
+                success=True,
+                output=skill.get("instructions", ""),
+                metadata={
+                    "executor_type": executor_type,
+                    "skill_name": skill_name,
+                    "skill_description": skill.get("description", ""),
+                },
+            )
+
         return ExecutorResult(
             executor_name=executor_name,
             success=False,
             error=f"Executor type '{executor_type}' not yet fully implemented",
             metadata={"executor_type": executor_type},
         )
+
+    async def _persist_result(
+        self,
+        run_id: str,
+        step_id: str,
+        result: ExecutorResult,
+    ) -> None:
+        """Persist normalized executor result evidence."""
+        now = datetime.now().isoformat()
+        status = StepStatus.COMPLETED.value if result.success else StepStatus.FAILED.value
+        await self._db.conn.execute(
+            """UPDATE steps
+               SET status = ?, output = ?, error = ?, finished_at = ?
+               WHERE id = ?""",
+            (
+                status,
+                json.dumps(
+                    {
+                        "output": result.output,
+                        "metadata": result.metadata,
+                        "facts": result.facts,
+                        "artifacts": result.artifacts,
+                    },
+                    default=str,
+                ),
+                result.error,
+                now,
+                step_id,
+            ),
+        )
+
+        for fact in result.facts:
+            await self._db.conn.execute(
+                """INSERT INTO facts (id, run_id, step_id, key, value, source, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(uuid.uuid4()),
+                    run_id,
+                    step_id,
+                    fact.get("key", "result"),
+                    str(fact.get("value", "")),
+                    fact.get("source", result.executor_name),
+                    now,
+                ),
+            )
+
+        for artifact in result.artifacts:
+            await self._db.conn.execute(
+                """INSERT INTO artifacts
+                   (id, run_id, step_id, name, artifact_type, content, metadata, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(uuid.uuid4()),
+                    run_id,
+                    step_id,
+                    artifact.get("name", "artifact"),
+                    artifact.get("artifact_type", artifact.get("type", "text")),
+                    artifact.get("content", ""),
+                    json.dumps(artifact.get("metadata", {}), default=str),
+                    now,
+                ),
+            )
+
+        if result.success:
+            await self._emitter.emit_step_completed(run_id, step_id)
+        else:
+            await self._emitter.emit_step_failed(run_id, step_id, result.error or "Executor failed")
+        await self._db.conn.commit()

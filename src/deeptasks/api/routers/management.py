@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from deeptasks.core.evaluation_service import EvaluationService
 from deeptasks.storage.evaluation_store import ensure_evaluation_table
+from deeptasks.storage.repositories import EvaluationRecordRepository
 
 router = APIRouter(prefix="/management", tags=["management"])
 
@@ -111,21 +112,27 @@ async def get_run_progress(request: Request, run_id: str) -> dict[str, Any]:
         (run_id,),
     )
     latest_event_row = await cursor.fetchone()
-    latest_event = dict(latest_event_row) if latest_event_row else None
+    latest_event = _serialize_event(dict(latest_event_row) if latest_event_row else None)
 
     total_steps = len(steps)
     completed_steps = sum(1 for s in steps if s.get("status") == "completed")
     failed_steps = sum(1 for s in steps if s.get("status") == "failed")
+    running_steps = sum(1 for s in steps if s.get("status") == "running")
+    pending_steps = sum(1 for s in steps if s.get("status") == "pending")
+    paused_steps = sum(1 for s in steps if s.get("status") == "paused")
+    cancelled_steps = sum(1 for s in steps if s.get("status") == "cancelled")
 
     current_step = None
     for step in steps:
-        if step.get("status") == "running":
+        if step.get("status") in ("running", "paused"):
             current_step = step
             break
 
     blocked_reason = None
     if latest_event and latest_event.get("event_type") == "approval_requested":
-        blocked_reason = latest_event.get("payload", {}).get("reason", "Approval pending")
+        payload = latest_event.get("payload", {})
+        reasons = payload.get("reasons") if isinstance(payload, dict) else None
+        blocked_reason = ", ".join(reasons) if reasons else "Approval pending"
 
     progress_ratio = completed_steps / total_steps if total_steps > 0 else 0.0
 
@@ -135,9 +142,13 @@ async def get_run_progress(request: Request, run_id: str) -> dict[str, Any]:
         "total_steps": total_steps,
         "completed_steps": completed_steps,
         "failed_steps": failed_steps,
+        "running_steps": running_steps,
+        "pending_steps": pending_steps,
+        "paused_steps": paused_steps,
+        "cancelled_steps": cancelled_steps,
         "progress_ratio": round(progress_ratio, 3),
         "current_step": current_step,
-        "latest_event": _serialize_event(latest_event),
+        "latest_event": latest_event,
         "blocked_reason": blocked_reason,
     }
 
@@ -284,7 +295,7 @@ async def get_evaluation_by_id(request: Request, evaluation_id: str) -> dict[str
     row = await cursor.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Evaluation not found")
-    record = EvaluationService._row_to_record(row)
+    record = EvaluationRecordRepository._row_to_record(row)
     return record.model_dump()
 
 

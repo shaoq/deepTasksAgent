@@ -15,6 +15,7 @@ from deeptasks.schemas.enums import (
 )
 from deeptasks.storage.database import Database
 from deeptasks.storage.event_store import SQLiteEventStore
+from deeptasks.storage.repositories import RunRepository, StepRepository
 
 
 class RunCreationError(Exception):
@@ -31,15 +32,17 @@ class RunService:
     def __init__(self, db: Database) -> None:
         self._db = db
         self._event_store = SQLiteEventStore(db)
+        self._runs = RunRepository(db)
+        self._steps = StepRepository(db)
 
     async def create_run_from_plan(self, plan_id: str) -> dict:
-        """Create a run for every task in an approved or active plan.
+        """Create one plan-level run and initialize one step per task.
 
         Args:
             plan_id: The plan to create runs from.
 
         Returns:
-            A dict with the primary run ID and all created run records.
+            A dict with the run ID and initialized step records.
 
         Raises:
             RunCreationError: If the plan is not approved or active, or not found.
@@ -63,74 +66,88 @@ class RunService:
             raise RunCreationError(f"Plan {plan_id} has no tasks")
 
         now = datetime.now().isoformat()
-        run_records: list[dict] = []
+        run_id = str(uuid.uuid4())
+        primary_task_id = dict(task_rows[0])["id"]
 
+        await self._runs.create(
+            {
+                "id": run_id,
+                "plan_id": plan_id,
+                "task_id": primary_task_id,
+                "status": RunStatus.QUEUED.value,
+                "created_at": now,
+            }
+        )
+
+        step_records: list[dict] = []
         for task_row in task_rows:
             task_data = dict(task_row)
-            run_id = str(uuid.uuid4())
-
-            await self._db.conn.execute(
-                """INSERT INTO runs (id, task_id, status, started_at, finished_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                (run_id, task_data["id"], RunStatus.QUEUED.value, None, None, now),
-            )
-
-            run_records.append(
+            step_id = str(uuid.uuid4())
+            step = {
+                "id": step_id,
+                "run_id": run_id,
+                "task_id": task_data["id"],
+                "executor_type": "default",
+                "executor_name": "default",
+                "description": f"Execute task: {task_data.get('title', '')}",
+                "status": StepStatus.PENDING.value,
+                "attempt": 0,
+                "created_at": now,
+            }
+            await self._steps.create(step)
+            step_records.append(
                 {
-                    "run_id": run_id,
+                    "step_id": step_id,
                     "task_id": task_data["id"],
-                    "status": RunStatus.QUEUED.value,
+                    "status": StepStatus.PENDING.value,
                     "created_at": now,
                 }
             )
 
-        run_records[0]["run_id"] if run_records else ""
-
-        for record in run_records:
-            await self._event_store.append(
-                run_id=record["run_id"],
-                event_type=EventType.PROGRESS.value,
-                payload={"message": "Run created from plan", "plan_id": plan_id},
-            )
+        await self._event_store.append(
+            run_id=run_id,
+            event_type=EventType.PROGRESS.value,
+            payload={
+                "message": "Run created from plan",
+                "plan_id": plan_id,
+                "step_count": len(step_records),
+            },
+        )
 
         await self._db.conn.commit()
 
         return {
+            "run_id": run_id,
             "plan_id": plan_id,
-            "runs": run_records,
-            "primary_run_id": run_records[0]["run_id"] if run_records else None,
+            "task_id": primary_task_id,
+            "status": RunStatus.QUEUED.value,
+            "steps": step_records,
+            "runs": [
+                {
+                    "run_id": run_id,
+                    "plan_id": plan_id,
+                    "task_id": primary_task_id,
+                    "status": RunStatus.QUEUED.value,
+                    "created_at": now,
+                }
+            ],
+            "primary_run_id": run_id,
             "created_at": now,
         }
 
     async def get_run(self, run_id: str) -> dict | None:
         """Retrieve a run by ID with its steps."""
-        cursor = await self._db.conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,))
-        run_row = await cursor.fetchone()
-        if not run_row:
+        run_data = await self._runs.find_by_id(run_id)
+        if not run_data:
             return None
 
-        run_data = dict(run_row)
-
-        cursor = await self._db.conn.execute(
-            "SELECT * FROM steps WHERE run_id = ? ORDER BY created_at",
-            (run_id,),
-        )
-        step_rows = await cursor.fetchall()
-        run_data["steps"] = [dict(row) for row in step_rows]
+        run_data["steps"] = await self._steps.find_by_run(run_id)
 
         return run_data
 
     async def list_runs_by_plan(self, plan_id: str) -> list[dict]:
-        """List all runs for tasks belonging to a plan."""
-        cursor = await self._db.conn.execute(
-            """SELECT r.* FROM runs r
-               JOIN tasks t ON r.task_id = t.id
-               WHERE t.plan_id = ?
-               ORDER BY r.created_at DESC""",
-            (plan_id,),
-        )
-        rows = await cursor.fetchall()
-        return [dict(row) for row in rows]
+        """List all plan-level runs for a plan."""
+        return await self._runs.find_by_plan(plan_id)
 
     async def transition_run(self, run_id: str, new_status: RunStatus) -> dict | None:
         """Transition a run to a new status with validation.
@@ -145,12 +162,10 @@ class RunService:
         Raises:
             RunStateError: If the transition is invalid.
         """
-        cursor = await self._db.conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,))
-        run_row = await cursor.fetchone()
-        if not run_row:
+        run_data = await self._runs.find_by_id(run_id)
+        if not run_data:
             return None
 
-        run_data = dict(run_row)
         current = RunStatus(run_data["status"])
 
         self._validate_transition(current, new_status)
@@ -162,15 +177,11 @@ class RunService:
         elif new_status in (RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED):
             updates["finished_at"] = now
 
-        await self._db.conn.execute(
-            """UPDATE runs SET status = ?, started_at = COALESCE(?, started_at),
-               finished_at = COALESCE(?, finished_at) WHERE id = ?""",
-            (
-                updates["status"],
-                updates.get("started_at"),
-                updates.get("finished_at"),
-                run_id,
-            ),
+        await self._runs.update_status(
+            run_id,
+            updates["status"],
+            started_at=updates.get("started_at"),
+            finished_at=updates.get("finished_at"),
         )
 
         event_type = self._status_to_event_type(new_status)
@@ -201,16 +212,9 @@ class RunService:
 
         now = datetime.now().isoformat()
 
-        await self._db.conn.execute(
-            "UPDATE runs SET status = ?, finished_at = ? WHERE id = ?",
-            (RunStatus.CANCELLED.value, now, run_id),
-        )
+        await self._runs.update_status(run_id, RunStatus.CANCELLED.value, finished_at=now)
 
-        cancellable = (StepStatus.PENDING.value, StepStatus.RUNNING.value)
-        await self._db.conn.execute(
-            "UPDATE steps SET status = ?, finished_at = ? WHERE run_id = ? AND status IN (?, ?)",
-            (StepStatus.FAILED.value, now, run_id, *cancellable),
-        )
+        await self._steps.cancel_active_for_run(run_id, now)
 
         await self._event_store.append(
             run_id=run_id,
@@ -242,10 +246,7 @@ class RunService:
 
         now = datetime.now().isoformat()
 
-        await self._db.conn.execute(
-            "UPDATE runs SET status = ?, finished_at = ? WHERE id = ?",
-            (RunStatus.FAILED.value, now, run_id),
-        )
+        await self._runs.update_status(run_id, RunStatus.FAILED.value, finished_at=now)
 
         await self._event_store.append(
             run_id=run_id,
@@ -256,6 +257,48 @@ class RunService:
 
         run_data["status"] = RunStatus.FAILED.value
         run_data["finished_at"] = now
+        return run_data
+
+    async def approve_run(self, run_id: str) -> dict | None:
+        """Approve a paused run and make blocked steps schedulable again."""
+        run_data = await self.get_run(run_id)
+        if not run_data:
+            return None
+
+        current = RunStatus(run_data["status"])
+        if current == RunStatus.PAUSED:
+            await self._steps.resume_paused_for_run(run_id)
+            await self._runs.update_status(run_id, RunStatus.RUNNING.value)
+            await self._event_store.append(
+                run_id=run_id,
+                event_type=EventType.APPROVAL_GRANTED.value,
+                payload={"message": "Run approved"},
+            )
+            await self._db.conn.commit()
+            run_data["status"] = RunStatus.RUNNING.value
+        return run_data
+
+    async def retry_run(self, run_id: str) -> dict | None:
+        """Retry a failed or cancelled run by resetting failed steps."""
+        run_data = await self.get_run(run_id)
+        if not run_data:
+            return None
+
+        current = RunStatus(run_data["status"])
+        if current not in (RunStatus.FAILED, RunStatus.CANCELLED):
+            raise RunStateError(f"Cannot retry run in '{current.value}' status")
+
+        await self._steps.reset_failed_for_run(run_id)
+        await self._runs.update_status(run_id, RunStatus.QUEUED.value)
+        await self._event_store.append(
+            run_id=run_id,
+            event_type=EventType.PROGRESS.value,
+            payload={"message": "Run queued for retry"},
+        )
+        await self._db.conn.commit()
+
+        run_data["status"] = RunStatus.QUEUED.value
+        run_data["finished_at"] = None
         return run_data
 
     @staticmethod

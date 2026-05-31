@@ -53,7 +53,7 @@ class TestRunCreation:
     """Tests for POST /runs/."""
 
     async def test_create_run_success(self, client: AsyncClient) -> None:
-        """Creating a run from an active plan should succeed."""
+        """Creating a run from an active plan should create one plan-level run."""
         plan = await _seed_active_plan_with_tasks(client)
 
         response = await client.post("/runs/", json={"plan_id": plan["plan_id"]})
@@ -63,6 +63,8 @@ class TestRunCreation:
         assert "runs" in body
         assert len(body["runs"]) == 1
         assert body["runs"][0]["status"] == "queued"
+        assert body["run_id"] == body["primary_run_id"]
+        assert len(body["steps"]) == 1
         assert body["plan_id"] == plan["plan_id"]
 
     async def test_create_run_nonexistent_plan(self, client: AsyncClient) -> None:
@@ -71,13 +73,14 @@ class TestRunCreation:
         assert response.status_code == 422
 
     async def test_create_run_multiple_tasks(self, client: AsyncClient) -> None:
-        """Creating a run from a plan with multiple tasks should create multiple runs."""
+        """Creating a run from a multi-task plan should initialize multiple steps."""
         plan = await _seed_active_plan_with_tasks(client, task_count=3)
 
         response = await client.post("/runs/", json={"plan_id": plan["plan_id"]})
         assert response.status_code == 201
         body = response.json()
-        assert len(body["runs"]) == 3
+        assert len(body["runs"]) == 1
+        assert len(body["steps"]) == 3
 
     async def test_create_run_draft_plan(self, client: AsyncClient) -> None:
         """Creating a run from a draft plan should return 422."""
@@ -116,9 +119,9 @@ class TestRunDetail:
 
         body = response.json()
         assert body["id"] == run_id
-        assert body["status"] == "queued"
+        assert body["status"] in ("queued", "running")
         assert "progress" in body
-        assert body["progress"]["total_steps"] == 0
+        assert body["progress"]["total_steps"] == 1
 
     async def test_get_run_not_found(self, client: AsyncClient) -> None:
         """Retrieving a nonexistent run should return 404."""

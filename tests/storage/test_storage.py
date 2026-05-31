@@ -37,12 +37,48 @@ class TestDatabaseBootstrap:
         assert "tool_configs" in tables
         assert "mcp_server_configs" in tables
         assert "skill_records" in tables
+        assert "task_dependencies" in tables
+        assert "provider_role_assignments" in tables
+
+    async def test_initialize_creates_plan_contract_columns(self, db: Database) -> None:
+        cursor = await db.conn.execute("PRAGMA table_info(plans)")
+        plan_columns = {row["name"] for row in await cursor.fetchall()}
+        assert "original_input" in plan_columns
+        assert "intent_analysis" in plan_columns
+        assert "assumptions" in plan_columns
+        assert "risk" in plan_columns
+
+        cursor = await db.conn.execute("PRAGMA table_info(tasks)")
+        task_columns = {row["name"] for row in await cursor.fetchall()}
+        assert "node_id" in task_columns
+        assert "task_type" in task_columns
+        assert "executor_hint" in task_columns
+        assert "expected_outputs" in task_columns
+        assert "acceptance_criteria" in task_columns
+
+    async def test_initialize_creates_execution_evidence_columns(
+        self, db: Database
+    ) -> None:
+        cursor = await db.conn.execute("PRAGMA table_info(facts)")
+        fact_columns = {row["name"] for row in await cursor.fetchall()}
+        assert "step_id" in fact_columns
+
+        cursor = await db.conn.execute("PRAGMA table_info(artifacts)")
+        artifact_columns = {row["name"] for row in await cursor.fetchall()}
+        assert "step_id" in artifact_columns
+
+    async def test_initialize_creates_provider_role_assignment_columns(
+        self, db: Database
+    ) -> None:
+        cursor = await db.conn.execute("PRAGMA table_info(provider_role_assignments)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        assert {"role", "provider_id", "created_at", "updated_at"}.issubset(columns)
 
     async def test_initialize_idempotent(self, db: Database) -> None:
         await db.initialize()
         cursor = await db.conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table'")
         count = (await cursor.fetchone())["count(*)"]
-        assert count >= 11
+        assert count >= 12
 
     async def test_conn_raises_before_init(self) -> None:
         database = Database(":memory:")

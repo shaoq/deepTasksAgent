@@ -72,6 +72,14 @@ class ExecutorRegistry:
                 metadata=executor,
             )
 
+        if executor.execution_status == "unsupported":
+            return ExecutorAvailability(
+                name=name,
+                available=False,
+                blocked_reasons=["Executor is configured but unsupported for runtime execution"],
+                metadata=executor,
+            )
+
         requires_approval = False
         approval_reasons: list[str] = []
         blocked_reasons: list[str] = []

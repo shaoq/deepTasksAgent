@@ -21,6 +21,11 @@ from deeptasks.schemas.planning import (
 )
 from deeptasks.schemas.provider import ProviderRole
 from deeptasks.storage.database import Database
+from deeptasks.storage.repositories import (
+    PlanRepository,
+    TaskDependencyRepository,
+    TaskRepository,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +58,9 @@ class PlanningService:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+        self._plans = PlanRepository(db)
+        self._tasks = TaskRepository(db)
+        self._dependencies = TaskDependencyRepository(db)
 
     async def generate_plan(self, request: PlanGenerationRequest) -> GeneratedPlan:
         """Generate a task plan DAG from user input.
@@ -105,45 +113,67 @@ class PlanningService:
         Returns:
             A dict with the persisted plan ID and task node IDs.
         """
+        self.validate_dag(plan)
+
         plan_id = str(uuid.uuid4())
         now = datetime.now().isoformat()
 
-        await self._db.conn.execute(
-            """INSERT INTO plans (id, title, description, status, tags, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                plan_id,
-                plan.title,
-                plan.description,
-                PlanStatus.DRAFT.value,
-                json.dumps([]),
-                now,
-                now,
-            ),
+        await self._plans.create(
+            {
+                "id": plan_id,
+                "title": plan.title,
+                "description": plan.description,
+                "status": PlanStatus.DRAFT.value,
+                "original_input": original_input,
+                "intent_analysis": intent_analysis or {},
+                "assumptions": plan.assumptions,
+                "risk": plan.risk.model_dump(),
+                "tags": [],
+                "created_at": now,
+                "updated_at": now,
+            }
         )
 
         task_id_map: dict[str, str] = {}
-        for node in plan.task_nodes:
+        for sort_order, node in enumerate(plan.task_nodes):
             db_task_id = str(uuid.uuid4())
             task_id_map[node.id] = db_task_id
 
-            await self._db.conn.execute(
-                """INSERT INTO tasks
-                   (id, plan_id, title, description, parent_task_id, dependencies, status, sort_order, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    db_task_id,
-                    plan_id,
-                    node.title,
-                    node.description,
-                    None,
-                    json.dumps(node.dependencies),
-                    TaskStatus.PENDING.value,
-                    0,
-                    now,
-                    now,
-                ),
+            await self._tasks.create(
+                {
+                    "id": db_task_id,
+                    "plan_id": plan_id,
+                    "title": node.title,
+                    "description": node.description,
+                    "node_id": node.id,
+                    "task_type": node.task_type,
+                    "executor_hint": node.executor_hint.model_dump()
+                    if node.executor_hint
+                    else None,
+                    "inputs": node.inputs,
+                    "expected_outputs": node.expected_outputs,
+                    "acceptance_criteria": [
+                        criterion.model_dump() for criterion in node.acceptance_criteria
+                    ],
+                    "risk": node.risk.model_dump(),
+                    "dependencies": node.dependencies,
+                    "status": TaskStatus.PENDING.value,
+                    "sort_order": sort_order,
+                    "created_at": now,
+                    "updated_at": now,
+                }
             )
+
+        canonical_edges = _canonical_dependency_edges(plan)
+        await self._dependencies.create_many(
+            plan_id,
+            [
+                {"from_node_id": edge.from_task_id, "to_node_id": edge.to_task_id}
+                for edge in canonical_edges
+            ],
+            task_id_map,
+            now,
+        )
 
         await self._db.conn.commit()
 
@@ -155,6 +185,8 @@ class PlanningService:
             "status": PlanStatus.DRAFT.value,
             "original_input": original_input,
             "intent_analysis": intent_analysis,
+            "assumptions": plan.assumptions,
+            "risk": plan.risk.model_dump(),
             "created_at": now,
             "updated_at": now,
         }
@@ -168,18 +200,23 @@ class PlanningService:
         Returns:
             A dict with plan data and task nodes, or None if not found.
         """
-        cursor = await self._db.conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
-        plan_row = await cursor.fetchone()
-        if not plan_row:
+        plan_data = await self._plans.find_by_id(plan_id)
+        if not plan_data:
             return None
 
-        plan_data = dict(plan_row)
-        cursor = await self._db.conn.execute(
-            "SELECT * FROM tasks WHERE plan_id = ? ORDER BY sort_order", (plan_id,)
-        )
-        task_rows = await cursor.fetchall()
+        tasks = await self._tasks.find_by_plan(plan_id)
+        edges = await self._dependencies.find_by_plan(plan_id)
 
-        plan_data["tasks"] = [dict(row) for row in task_rows]
+        plan_data["tasks"] = tasks
+        plan_data["dependencies"] = [
+            {
+                "from_task_id": edge["from_node_id"],
+                "to_task_id": edge["to_node_id"],
+                "from_db_task_id": edge["from_task_id"],
+                "to_db_task_id": edge["to_task_id"],
+            }
+            for edge in edges
+        ]
         return plan_data
 
     async def approve_plan(self, plan_id: str, approved: bool, notes: str = "") -> dict | None:
@@ -193,25 +230,29 @@ class PlanningService:
         Returns:
             Updated plan dict, or None if not found.
         """
-        cursor = await self._db.conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
-        plan_row = await cursor.fetchone()
+        plan_row = await self._plans.find_by_id(plan_id)
         if not plan_row:
             return None
 
         now = datetime.now().isoformat()
         new_status = PlanStatus.ACTIVE.value if approved else PlanStatus.CANCELLED.value
+        approved_at = now if approved else None
 
-        await self._db.conn.execute(
-            "UPDATE plans SET status = ?, updated_at = ? WHERE id = ?",
-            (new_status, now, plan_id),
+        await self._plans.update_approval(
+            plan_id,
+            new_status,
+            now,
+            approval_notes=notes,
+            approved_at=approved_at,
         )
         await self._db.conn.commit()
 
-        result = dict(plan_row)
+        result = plan_row
         result["status"] = new_status
         result["updated_at"] = now
         result["approved"] = approved
         result["approval_notes"] = notes
+        result["approved_at"] = approved_at
         return result
 
     @staticmethod
@@ -239,7 +280,9 @@ class PlanningService:
                 if dep_id not in task_ids:
                     raise DAGValidationError(f"Task {node.id} depends on unknown task: {dep_id}")
 
-        if _has_cycle(plan.task_nodes, plan.dependencies):
+        canonical_edges = _canonical_dependency_edges(plan)
+
+        if _has_cycle(plan.task_nodes, canonical_edges):
             raise DAGValidationError("Generated plan contains a dependency cycle")
 
     def _parse_response(self, raw_content: str) -> GeneratedPlan:
@@ -273,6 +316,7 @@ class PlanningService:
             description=data.get("description", ""),
             task_nodes=task_nodes,
             dependencies=dependencies,
+            risk=data.get("risk", {"level": data.get("risk_level", "none")}),
             assumptions=data.get("assumptions", []),
         )
 
@@ -291,10 +335,36 @@ class PlanningService:
             title=data.get("title", "Untitled Task"),
             description=data.get("description", ""),
             task_type=data.get("task_type", "generic"),
+            executor_hint=data.get("executor_hint"),
+            inputs=data.get("inputs", {}),
             dependencies=data.get("dependencies", []),
             expected_outputs=data.get("expected_outputs", []),
             acceptance_criteria=criteria,
+            risk=data.get("risk", {"level": data.get("risk_level", "none")}),
         )
+
+
+def _canonical_dependency_edges(plan: GeneratedPlan) -> list[DependencyEdge]:
+    """Return validated dependency edges from node dependency lists."""
+    node_edges = {
+        (dep_id, node.id)
+        for node in plan.task_nodes
+        for dep_id in node.dependencies
+    }
+    explicit_edges = {
+        (edge.from_task_id, edge.to_task_id)
+        for edge in plan.dependencies
+    }
+
+    if explicit_edges and explicit_edges != node_edges:
+        raise DAGValidationError(
+            "Generated plan dependency edges do not match task node dependencies"
+        )
+
+    return [
+        DependencyEdge(from_task_id=from_task_id, to_task_id=to_task_id)
+        for from_task_id, to_task_id in sorted(node_edges or explicit_edges)
+    ]
 
 
 def _has_cycle(task_nodes: list[TaskNode], edges: list[DependencyEdge]) -> bool:

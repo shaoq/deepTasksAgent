@@ -8,6 +8,12 @@ CREATE TABLE IF NOT EXISTS plans (
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'draft',
+    original_input TEXT NOT NULL DEFAULT '',
+    intent_analysis TEXT NOT NULL DEFAULT '{}',
+    assumptions TEXT NOT NULL DEFAULT '[]',
+    risk TEXT NOT NULL DEFAULT '{}',
+    approval_notes TEXT NOT NULL DEFAULT '',
+    approved_at TEXT,
     tags TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -19,6 +25,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     parent_task_id TEXT,
+    node_id TEXT,
+    task_type TEXT NOT NULL DEFAULT 'generic',
+    executor_hint TEXT NOT NULL DEFAULT 'null',
+    inputs TEXT NOT NULL DEFAULT '{}',
+    expected_outputs TEXT NOT NULL DEFAULT '[]',
+    acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+    risk TEXT NOT NULL DEFAULT '{}',
     dependencies TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'pending',
     sort_order INTEGER NOT NULL DEFAULT 0,
@@ -27,26 +40,47 @@ CREATE TABLE IF NOT EXISTS tasks (
     FOREIGN KEY (plan_id) REFERENCES plans(id)
 );
 
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES plans(id),
+    from_task_id TEXT NOT NULL REFERENCES tasks(id),
+    to_task_id TEXT NOT NULL REFERENCES tasks(id),
+    from_node_id TEXT NOT NULL,
+    to_node_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (plan_id) REFERENCES plans(id)
+);
+
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
-    task_id TEXT NOT NULL REFERENCES tasks(id),
+    plan_id TEXT REFERENCES plans(id),
+    task_id TEXT REFERENCES tasks(id),
     status TEXT NOT NULL DEFAULT 'queued',
     started_at TEXT,
     finished_at TEXT,
     created_at TEXT NOT NULL,
+    FOREIGN KEY (plan_id) REFERENCES plans(id),
     FOREIGN KEY (task_id) REFERENCES tasks(id)
 );
 
 CREATE TABLE IF NOT EXISTS steps (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id),
+    task_id TEXT REFERENCES tasks(id),
     executor_type TEXT NOT NULL,
+    executor_name TEXT NOT NULL DEFAULT 'default',
     description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
+    attempt INTEGER NOT NULL DEFAULT 0,
+    approval_status TEXT NOT NULL DEFAULT '',
+    input TEXT NOT NULL DEFAULT '{}',
+    output TEXT NOT NULL DEFAULT '{}',
+    error TEXT,
     started_at TEXT,
     finished_at TEXT,
     created_at TEXT NOT NULL,
-    FOREIGN KEY (run_id) REFERENCES runs(id)
+    FOREIGN KEY (run_id) REFERENCES runs(id),
+    FOREIGN KEY (task_id) REFERENCES tasks(id)
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -62,6 +96,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS facts (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id),
+    step_id TEXT,
     key TEXT NOT NULL,
     value TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'agent',
@@ -72,6 +107,7 @@ CREATE TABLE IF NOT EXISTS facts (
 CREATE TABLE IF NOT EXISTS artifacts (
     id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL REFERENCES runs(id),
+    step_id TEXT,
     name TEXT NOT NULL,
     artifact_type TEXT NOT NULL,
     content TEXT NOT NULL DEFAULT '',
@@ -88,6 +124,14 @@ CREATE TABLE IF NOT EXISTS model_configs (
     base_url TEXT,
     extra_params TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS provider_role_assignments (
+    role TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL REFERENCES model_configs(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (provider_id) REFERENCES model_configs(id)
 );
 
 CREATE TABLE IF NOT EXISTS tool_configs (
@@ -130,11 +174,17 @@ CREATE TABLE IF NOT EXISTS skill_records (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_plan_id ON tasks(plan_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_node_id ON tasks(plan_id, node_id);
+CREATE INDEX IF NOT EXISTS idx_task_dependencies_plan_id ON task_dependencies(plan_id);
+CREATE INDEX IF NOT EXISTS idx_task_dependencies_to_task_id ON task_dependencies(to_task_id);
+CREATE INDEX IF NOT EXISTS idx_runs_plan_id ON runs(plan_id);
 CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_steps_run_id ON steps(run_id);
+CREATE INDEX IF NOT EXISTS idx_steps_task_id ON steps(task_id);
 CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
 CREATE INDEX IF NOT EXISTS idx_facts_run_id ON facts(run_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_run_id ON artifacts(run_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_step_id ON artifacts(step_id);
 """
 
 
@@ -150,6 +200,7 @@ class Database:
         self._connection = await aiosqlite.connect(self._db_path)
         self._connection.row_factory = aiosqlite.Row
         await self._connection.executescript(_SCHEMA_SQL)
+        await self._run_migrations()
         await self._connection.commit()
 
     async def close(self) -> None:
@@ -164,3 +215,80 @@ class Database:
         if self._connection is None:
             raise RuntimeError("Database not initialized. Call initialize() first.")
         return self._connection
+
+    async def _run_migrations(self) -> None:
+        """Apply idempotent lightweight migrations for local SQLite databases."""
+        await self._ensure_columns(
+            "plans",
+            {
+                "original_input": "TEXT NOT NULL DEFAULT ''",
+                "intent_analysis": "TEXT NOT NULL DEFAULT '{}'",
+                "assumptions": "TEXT NOT NULL DEFAULT '[]'",
+                "risk": "TEXT NOT NULL DEFAULT '{}'",
+                "approval_notes": "TEXT NOT NULL DEFAULT ''",
+                "approved_at": "TEXT",
+            },
+        )
+        await self._ensure_columns(
+            "tasks",
+            {
+                "node_id": "TEXT",
+                "task_type": "TEXT NOT NULL DEFAULT 'generic'",
+                "executor_hint": "TEXT NOT NULL DEFAULT 'null'",
+                "inputs": "TEXT NOT NULL DEFAULT '{}'",
+                "expected_outputs": "TEXT NOT NULL DEFAULT '[]'",
+                "acceptance_criteria": "TEXT NOT NULL DEFAULT '[]'",
+                "risk": "TEXT NOT NULL DEFAULT '{}'",
+            },
+        )
+        await self._connection.execute(
+            "UPDATE tasks SET node_id = id WHERE node_id IS NULL OR node_id = ''"
+        )
+        await self._ensure_columns(
+            "runs",
+            {
+                "plan_id": "TEXT REFERENCES plans(id)",
+            },
+        )
+        await self._ensure_columns(
+            "steps",
+            {
+                "task_id": "TEXT REFERENCES tasks(id)",
+                "executor_name": "TEXT NOT NULL DEFAULT 'default'",
+                "attempt": "INTEGER NOT NULL DEFAULT 0",
+                "approval_status": "TEXT NOT NULL DEFAULT ''",
+                "input": "TEXT NOT NULL DEFAULT '{}'",
+                "output": "TEXT NOT NULL DEFAULT '{}'",
+                "error": "TEXT",
+            },
+        )
+        await self._connection.execute(
+            """UPDATE runs
+               SET plan_id = (
+                   SELECT tasks.plan_id FROM tasks WHERE tasks.id = runs.task_id
+               )
+               WHERE plan_id IS NULL AND task_id IS NOT NULL"""
+        )
+        await self._ensure_columns(
+            "facts",
+            {
+                "step_id": "TEXT",
+            },
+        )
+        await self._ensure_columns(
+            "artifacts",
+            {
+                "step_id": "TEXT",
+            },
+        )
+
+    async def _ensure_columns(self, table: str, columns: dict[str, str]) -> None:
+        """Add missing columns to an existing table."""
+        if self._connection is None:
+            raise RuntimeError("Database not initialized. Call initialize() first.")
+
+        cursor = await self._connection.execute(f"PRAGMA table_info({table})")
+        existing = {row["name"] for row in await cursor.fetchall()}
+        for name, definition in columns.items():
+            if name not in existing:
+                await self._connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")

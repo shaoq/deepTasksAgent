@@ -172,6 +172,31 @@ class SkillService:
         row = await cursor.fetchone()
         return self._row_to_dict(row) if row else None
 
+    async def prepare_runtime_context(self, name: str) -> dict:
+        """Return skill instructions and metadata for runtime use."""
+        skill = await self.get_skill_by_name(name)
+        if not skill:
+            return {
+                "available": False,
+                "error": f"Skill '{name}' is not registered",
+            }
+        if skill.get("load_error"):
+            return {
+                "available": False,
+                "error": skill["load_error"],
+                "skill": skill,
+            }
+        return {
+            "available": True,
+            "instructions": skill.get("instructions", ""),
+            "metadata": {
+                "name": skill.get("name"),
+                "description": skill.get("description", ""),
+                "allowed_tools": skill.get("allowed_tools", []),
+                "requires_approval": skill.get("requires_approval", False),
+            },
+        }
+
     async def reload_skills(self, directories: list[str]) -> list[dict]:
         """Clear existing skill records and reload from configured directories.
 

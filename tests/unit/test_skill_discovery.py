@@ -5,9 +5,11 @@ from pathlib import Path
 import pytest
 
 from deeptasks.core.skill_service import (
+    SkillService,
     parse_skill_md,
     scan_skill_directories,
 )
+from deeptasks.storage.database import Database
 
 
 @pytest.fixture
@@ -208,3 +210,47 @@ class TestScanSkillDirectories:
         (sub_b / "SKILL.md").write_text("# B")
         results = scan_skill_directories([str(dir_a), str(dir_b)])
         assert len(results) == 2
+
+
+class TestSkillRuntimeContext:
+    """Tests for preparing skill instructions for runtime execution."""
+
+    async def test_prepare_runtime_context_returns_instructions_and_metadata(
+        self, skill_dir: Path
+    ) -> None:
+        skill_subdir = skill_dir / "runtime-skill"
+        skill_subdir.mkdir()
+        (skill_subdir / "SKILL.md").write_text(
+            "---\n"
+            "name: runtime-skill\n"
+            "description: Runtime helper\n"
+            "allowed_tools: [bash]\n"
+            "requires_approval: true\n"
+            "---\n\n"
+            "# Runtime Instructions\n\nDo the runtime work."
+        )
+        db = Database(":memory:")
+        await db.initialize()
+        try:
+            service = SkillService(db)
+            await service.reload_skills([str(skill_dir)])
+
+            context = await service.prepare_runtime_context("runtime-skill")
+
+            assert context["available"] is True
+            assert "# Runtime Instructions" in context["instructions"]
+            assert context["metadata"]["description"] == "Runtime helper"
+            assert context["metadata"]["allowed_tools"] == ["bash"]
+            assert context["metadata"]["requires_approval"] is True
+        finally:
+            await db.close()
+
+    async def test_prepare_runtime_context_reports_missing_skill(self) -> None:
+        db = Database(":memory:")
+        await db.initialize()
+        try:
+            context = await SkillService(db).prepare_runtime_context("missing")
+            assert context["available"] is False
+            assert "not registered" in context["error"]
+        finally:
+            await db.close()

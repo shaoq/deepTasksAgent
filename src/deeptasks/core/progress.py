@@ -46,10 +46,15 @@ class ProgressCalculator:
         failed = counts.get(StepStatus.FAILED.value, 0)
         running = counts.get(StepStatus.RUNNING.value, 0)
         pending = counts.get(StepStatus.PENDING.value, 0)
+        paused = counts.get(StepStatus.PAUSED.value, 0)
+        cancelled = counts.get(StepStatus.CANCELLED.value, 0)
         skipped = counts.get(StepStatus.SKIPPED.value, 0)
 
-        finished = completed + failed + skipped
+        finished = completed + failed + skipped + cancelled
         percentage = round((finished / total) * 100, 1) if total > 0 else 0.0
+
+        latest_events = await self._event_store.find_by_run(run_id)
+        latest_event = latest_events[-1] if latest_events else None
 
         return {
             "run_id": run_id,
@@ -58,7 +63,10 @@ class ProgressCalculator:
             "failed_steps": failed,
             "running_steps": running,
             "pending_steps": pending,
+            "paused_steps": paused,
+            "cancelled_steps": cancelled,
             "percentage": percentage,
+            "latest_event": latest_event,
         }
 
     async def calculate_plan_progress(self, plan_id: str) -> dict:

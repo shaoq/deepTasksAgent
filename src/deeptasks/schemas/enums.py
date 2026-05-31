@@ -44,6 +44,8 @@ class StepStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+    PAUSED = "paused"
 
 
 class EventType(StrEnum):

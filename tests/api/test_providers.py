@@ -101,3 +101,49 @@ class TestProviderEndpoints:
         list_resp = await client.get("/providers/")
         assert list_resp.status_code == 200
         assert len(list_resp.json()) >= 1
+
+    async def test_provider_role_default_crud(self, client: AsyncClient) -> None:
+        create_data = {
+            "name": "role-default",
+            "provider_type": "openai_compatible",
+            "default_model": "gpt-4o",
+            "api_key_env": "K",
+        }
+        create_resp = await client.post("/providers/", json=create_data)
+        provider_id = create_resp.json()["id"]
+
+        set_resp = await client.put(
+            "/providers/defaults/planning",
+            json={"role": "planning", "provider_id": provider_id},
+        )
+        assert set_resp.status_code == 200
+        assert set_resp.json() == {"role": "planning", "provider_id": provider_id}
+
+        get_resp = await client.get("/providers/defaults/planning")
+        assert get_resp.status_code == 200
+        assert get_resp.json()["provider_id"] == provider_id
+
+        list_resp = await client.get("/providers/defaults/")
+        assert list_resp.status_code == 200
+        assert {"role": "planning", "provider_id": provider_id} in list_resp.json()
+
+    async def test_provider_role_default_validates_role_match(
+        self, client: AsyncClient
+    ) -> None:
+        create_resp = await client.post(
+            "/providers/",
+            json={
+                "name": "role-mismatch",
+                "provider_type": "openai_compatible",
+                "default_model": "gpt-4o",
+                "api_key_env": "K",
+            },
+        )
+        provider_id = create_resp.json()["id"]
+
+        response = await client.put(
+            "/providers/defaults/planning",
+            json={"role": "evaluation", "provider_id": provider_id},
+        )
+
+        assert response.status_code == 422

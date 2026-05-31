@@ -6,8 +6,6 @@ risks, and a final recommendation.
 """
 
 import json
-import uuid
-from datetime import datetime
 
 from deeptasks.schemas.enums import EventType, RunStatus, StepStatus
 from deeptasks.schemas.evaluation import (
@@ -20,6 +18,7 @@ from deeptasks.schemas.evaluation import (
     ResidualRisk,
 )
 from deeptasks.storage.database import Database
+from deeptasks.storage.repositories import EvaluationEvidenceRepository, EvaluationRecordRepository
 
 
 class EvaluationService:
@@ -27,6 +26,8 @@ class EvaluationService:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+        self._evidence_repo = EvaluationEvidenceRepository(db)
+        self._record_repo = EvaluationRecordRepository(db)
 
     async def evaluate(self, run_id: str) -> EvaluationResult:
         """Run deterministic evaluation for a single run.
@@ -38,15 +39,15 @@ class EvaluationService:
             EvaluationResult with scores, evidence, missing items, risks,
             and recommendation.
         """
-        run = await self._get_run(run_id)
+        run = await self._evidence_repo.get_run(run_id)
         if not run:
             return self._unknown_run_result(run_id)
 
-        task = await self._get_task(run["task_id"])
-        steps = await self._get_steps(run_id)
-        facts = await self._get_facts(run_id)
-        artifacts = await self._get_artifacts(run_id)
-        events = await self._get_events(run_id)
+        task = await self._evidence_repo.get_task(run["task_id"])
+        steps = await self._evidence_repo.get_steps(run_id)
+        facts = await self._evidence_repo.get_facts(run_id)
+        artifacts = await self._evidence_repo.get_artifacts(run_id)
+        events = await self._evidence_repo.get_events(run_id)
 
         evidence = self._collect_evidence(run, task, steps, facts, artifacts, events)
         acceptance_criteria = self._extract_acceptance_criteria(task)
@@ -80,43 +81,7 @@ class EvaluationService:
         Returns:
             The persisted EvaluationRecord.
         """
-        record_id = str(uuid.uuid4())
-        now = datetime.now().isoformat()
-
-        await self._db.conn.execute(
-            """INSERT INTO evaluations
-               (id, run_id, plan_id, evaluation_type, scores, evidence,
-                missing_items, risks, recommendation, model_feedback, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                record_id,
-                result.run_id,
-                plan_id,
-                result.evaluation_type,
-                json.dumps(result.scores.model_dump()),
-                json.dumps([e.model_dump() for e in result.evidence]),
-                json.dumps([m.model_dump() for m in result.missing_items]),
-                json.dumps([r.model_dump() for r in result.risks]),
-                result.recommendation.value,
-                result.model_feedback,
-                now,
-            ),
-        )
-        await self._db.conn.commit()
-
-        return EvaluationRecord(
-            id=record_id,
-            run_id=result.run_id,
-            plan_id=plan_id,
-            evaluation_type=result.evaluation_type,
-            scores=result.scores,
-            evidence=result.evidence,
-            missing_items=result.missing_items,
-            risks=result.risks,
-            recommendation=result.recommendation,
-            model_feedback=result.model_feedback,
-            created_at=datetime.fromisoformat(now),
-        )
+        return await self._record_repo.create(result, plan_id=plan_id)
 
     async def evaluate_and_persist(self, run_id: str, plan_id: str = "") -> EvaluationRecord:
         """Evaluate a run and persist the result as a single operation.
@@ -131,9 +96,9 @@ class EvaluationService:
         result = await self.evaluate(run_id)
         plan = plan_id
         if not plan:
-            run = await self._get_run(run_id)
+            run = await self._evidence_repo.get_run(run_id)
             if run:
-                task = await self._get_task(run["task_id"])
+                task = await self._evidence_repo.get_task(run["task_id"])
                 if task:
                     plan = task.get("plan_id", "")
         return await self.persist(result, plan_id=plan)
@@ -147,12 +112,7 @@ class EvaluationService:
         Returns:
             The most recent EvaluationRecord or None.
         """
-        cursor = await self._db.conn.execute(
-            "SELECT * FROM evaluations WHERE run_id = ? ORDER BY created_at DESC LIMIT 1",
-            (run_id,),
-        )
-        row = await cursor.fetchone()
-        return self._row_to_record(row) if row else None
+        return await self._record_repo.get_latest(run_id)
 
     async def list_evaluations(self, run_id: str) -> list[EvaluationRecord]:
         """List all evaluation records for a run.
@@ -163,53 +123,7 @@ class EvaluationService:
         Returns:
             List of EvaluationRecord instances ordered by creation time.
         """
-        cursor = await self._db.conn.execute(
-            "SELECT * FROM evaluations WHERE run_id = ? ORDER BY created_at ASC",
-            (run_id,),
-        )
-        rows = await cursor.fetchall()
-        return [self._row_to_record(row) for row in rows]
-
-    # --- Data access helpers ---
-
-    async def _get_run(self, run_id: str) -> dict | None:
-        cursor = await self._db.conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,))
-        row = await cursor.fetchone()
-        return dict(row) if row else None
-
-    async def _get_task(self, task_id: str) -> dict | None:
-        cursor = await self._db.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,))
-        row = await cursor.fetchone()
-        return dict(row) if row else None
-
-    async def _get_steps(self, run_id: str) -> list[dict]:
-        cursor = await self._db.conn.execute(
-            "SELECT * FROM steps WHERE run_id = ? ORDER BY created_at ASC",
-            (run_id,),
-        )
-        return [dict(row) for row in await cursor.fetchall()]
-
-    async def _get_facts(self, run_id: str) -> list[dict]:
-        cursor = await self._db.conn.execute(
-            "SELECT * FROM facts WHERE run_id = ?",
-            (run_id,),
-        )
-        return [dict(row) for row in await cursor.fetchall()]
-
-    async def _get_artifacts(self, run_id: str) -> list[dict]:
-        cursor = await self._db.conn.execute(
-            "SELECT * FROM artifacts WHERE run_id = ?",
-            (run_id,),
-        )
-        return [dict(row) for row in await cursor.fetchall()]
-
-    async def _get_events(self, run_id: str) -> list[dict]:
-        cursor = await self._db.conn.execute(
-            "SELECT * FROM events WHERE run_id = ? ORDER BY timestamp ASC",
-            (run_id,),
-        )
-        rows = await cursor.fetchall()
-        return [self._parse_event_row(row) for row in rows]
+        return await self._record_repo.list_by_run(run_id)
 
     # --- Core evaluation logic ---
 
@@ -247,6 +161,18 @@ class EvaluationService:
                     confidence=1.0 if step_status == StepStatus.COMPLETED.value else 0.3,
                 )
             )
+            step_output = self._parse_json_field(step.get("output"), {})
+            if step_output:
+                evidence.append(
+                    EvidenceItem(
+                        source="step_output",
+                        source_id=step["id"],
+                        description=f"Step output: {str(step_output)[:160]}",
+                        confidence=step_output.get("metadata", {}).get("confidence", 0.8)
+                        if isinstance(step_output, dict)
+                        else 0.8,
+                    )
+                )
 
         for fact in facts:
             evidence.append(
@@ -307,6 +233,18 @@ class EvaluationService:
             if isinstance(criteria_json, list):
                 return criteria_json
         return []
+
+    @staticmethod
+    def _parse_json_field(value: object, default: object) -> object:
+        """Parse JSON storage fields used as evaluation evidence."""
+        if value in (None, ""):
+            return default
+        if not isinstance(value, str):
+            return value
+        try:
+            return json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return default
 
     def _detect_missing_items(
         self,
@@ -571,55 +509,4 @@ class EvaluationService:
                 )
             ],
             recommendation=Recommendation.NEEDS_REVIEW,
-        )
-
-    @staticmethod
-    def _parse_event_row(row: object) -> dict:
-        """Parse an event row, decoding JSON payload."""
-        data = dict(row)
-        if "payload" in data and isinstance(data["payload"], str):
-            try:
-                data["payload"] = json.loads(data["payload"])
-            except (json.JSONDecodeError, TypeError):
-                data["payload"] = {}
-        return data
-
-    @staticmethod
-    def _row_to_record(row: object) -> EvaluationRecord:
-        """Convert a database row to an EvaluationRecord."""
-        data = dict(row)
-        scores_data = data.get("scores", "{}")
-        if isinstance(scores_data, str):
-            scores_data = json.loads(scores_data)
-        scores = EvaluationScore(**scores_data)
-
-        evidence_data = data.get("evidence", "[]")
-        if isinstance(evidence_data, str):
-            evidence_data = json.loads(evidence_data)
-        evidence = [EvidenceItem(**e) for e in evidence_data]
-
-        missing_data = data.get("missing_items", "[]")
-        if isinstance(missing_data, str):
-            missing_data = json.loads(missing_data)
-        missing_items = [MissingItem(**m) for m in missing_data]
-
-        risks_data = data.get("risks", "[]")
-        if isinstance(risks_data, str):
-            risks_data = json.loads(risks_data)
-        risks = [ResidualRisk(**r) for r in risks_data]
-
-        return EvaluationRecord(
-            id=data["id"],
-            run_id=data["run_id"],
-            plan_id=data.get("plan_id", ""),
-            evaluation_type=data.get("evaluation_type", "deterministic"),
-            scores=scores,
-            evidence=evidence,
-            missing_items=missing_items,
-            risks=risks,
-            recommendation=Recommendation(data.get("recommendation", "needs_review")),
-            model_feedback=data.get("model_feedback"),
-            created_at=datetime.fromisoformat(data["created_at"])
-            if isinstance(data.get("created_at"), str)
-            else data.get("created_at", datetime.now()),
         )

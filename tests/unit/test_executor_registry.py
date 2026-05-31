@@ -17,6 +17,7 @@ def _make_executor(
     capabilities: list[str] | None = None,
     permissions: list[Permission] | None = None,
     enabled: bool = True,
+    execution_status: str = "executable",
 ) -> ExecutorMetadata:
     return ExecutorMetadata(
         executor_type=executor_type,
@@ -24,6 +25,7 @@ def _make_executor(
         enabled=enabled,
         capabilities=capabilities or [],
         permissions=permissions or [],
+        execution_status=execution_status,
     )
 
 
@@ -114,6 +116,13 @@ class TestPolicyAvailability:
         avail = registry.check_availability("off")
         assert avail.available is False
         assert "Executor is disabled" in avail.blocked_reasons
+
+    def test_unsupported_executor_is_reported_unavailable(self):
+        registry = ExecutorRegistry()
+        registry.register(_make_executor("mcp-later", execution_status="unsupported"))
+        avail = registry.check_availability("mcp-later")
+        assert avail.available is False
+        assert "unsupported" in avail.blocked_reasons[0]
 
     def test_shell_blocked_by_policy(self):
         policy = ExecutionPolicy(shell=ShellPolicy(allowed=False))

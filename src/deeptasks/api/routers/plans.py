@@ -7,6 +7,8 @@ from fastapi import APIRouter, HTTPException, Request
 
 from deeptasks.core.planning_service import DAGValidationError, PlanningService
 from deeptasks.schemas.planning import (
+    DependencyEdge,
+    ExecutorHint,
     PlanApprovalRequest,
     PlanGenerationRequest,
     PlanResponse,
@@ -25,21 +27,33 @@ def _plan_row_to_response(plan_data: dict[str, Any]) -> PlanResponse:
     """Convert a persisted plan dict to a PlanResponse."""
     task_nodes = []
     for task_dict in plan_data.get("tasks", []):
-        deps = task_dict.get("dependencies", "[]")
-        if isinstance(deps, str):
-            deps = json.loads(deps)
+        deps = _parse_json_field(task_dict.get("dependencies", []), [])
+        executor_hint = _parse_json_field(task_dict.get("executor_hint"), None)
         task_nodes.append(
             TaskNode(
-                id=task_dict["id"],
+                id=task_dict.get("node_id") or task_dict["id"],
                 title=task_dict["title"],
                 description=task_dict.get("description", ""),
+                task_type=task_dict.get("task_type", "generic"),
+                executor_hint=ExecutorHint(**executor_hint) if executor_hint else None,
+                inputs=_parse_json_field(task_dict.get("inputs", {}), {}),
+                expected_outputs=_parse_json_field(task_dict.get("expected_outputs", []), []),
+                acceptance_criteria=_parse_json_field(
+                    task_dict.get("acceptance_criteria", []), []
+                ),
+                risk=_parse_json_field(task_dict.get("risk", {}), {}),
                 dependencies=deps,
             )
         )
 
-    tags = plan_data.get("tags", "[]")
-    if isinstance(tags, str):
-        tags = json.loads(tags)
+    tags = _parse_json_field(plan_data.get("tags", []), [])
+    dependencies = [
+        DependencyEdge(
+            from_task_id=edge["from_task_id"],
+            to_task_id=edge["to_task_id"],
+        )
+        for edge in plan_data.get("dependencies", [])
+    ]
 
     return PlanResponse(
         id=plan_data["id"],
@@ -47,13 +61,30 @@ def _plan_row_to_response(plan_data: dict[str, Any]) -> PlanResponse:
         description=plan_data.get("description", ""),
         status=plan_data.get("status", "draft"),
         original_input=plan_data.get("original_input", ""),
-        intent_analysis=plan_data.get("intent_analysis"),
+        intent_analysis=_parse_json_field(plan_data.get("intent_analysis"), None),
+        assumptions=_parse_json_field(plan_data.get("assumptions", []), []),
+        risk=_parse_json_field(plan_data.get("risk", {}), {}),
         task_nodes=task_nodes,
+        dependencies=dependencies,
         approved=plan_data.get("approved", False),
+        approval_notes=plan_data.get("approval_notes", ""),
+        approved_at=plan_data.get("approved_at"),
         tags=tags,
         created_at=plan_data.get("created_at", ""),
         updated_at=plan_data.get("updated_at", ""),
     )
+
+
+def _parse_json_field(value: Any, default: Any) -> Any:
+    """Parse a JSON-encoded storage field if needed."""
+    if value in (None, ""):
+        return default
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return default
 
 
 @router.post("/", response_model=PlanResponse, status_code=201)
@@ -81,8 +112,6 @@ async def create_plan(
     if not plan_data:
         raise HTTPException(status_code=500, detail="Failed to retrieve persisted plan")
 
-    plan_data["original_input"] = data.user_input
-    plan_data["intent_analysis"] = intent_analysis
     plan_data["approved"] = False
     return _plan_row_to_response(plan_data)
 

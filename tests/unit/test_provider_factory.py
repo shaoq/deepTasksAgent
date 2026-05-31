@@ -92,6 +92,49 @@ class TestFactoryDefaults:
             adapter = await factory.get_default_model(ProviderRole.PLANNING)
         assert isinstance(adapter, OpenAICompatibleAdapter)
 
+    async def test_get_default_model_uses_role_assignment(
+        self, db: Database, factory: ModelProviderFactory
+    ) -> None:
+        svc = ProviderService(db)
+        first_id = await _create_test_provider(db)
+        assigned = await svc.create(
+            ProviderCreate(
+                name="assigned",
+                provider_type=ProviderType.OPENAI_COMPATIBLE,
+                default_model="gpt-assigned",
+                api_key_env="ASSIGNED_API_KEY",
+            )
+        )
+        await svc.set_default_for_role(ProviderRole.EVALUATION, assigned.id)
+
+        with patch.dict(os.environ, {"TEST_API_KEY": "sk-first", "ASSIGNED_API_KEY": "sk-role"}):
+            adapter = await factory.get_default_model(ProviderRole.EVALUATION)
+
+        assert isinstance(adapter, OpenAICompatibleAdapter)
+        assert adapter._model == "gpt-assigned"
+        assert assigned.id != first_id
+
+    async def test_get_default_model_disabled_assignment_raises(
+        self, db: Database, factory: ModelProviderFactory
+    ) -> None:
+        svc = ProviderService(db)
+        provider = await svc.create(
+            ProviderCreate(
+                name="assigned-disabled",
+                provider_type=ProviderType.OPENAI_COMPATIBLE,
+                default_model="gpt-4o",
+                api_key_env="ASSIGNED_API_KEY",
+                enabled=False,
+            )
+        )
+        await svc.set_default_for_role(ProviderRole.EXECUTION, provider.id)
+
+        with (
+            patch.dict(os.environ, {"ASSIGNED_API_KEY": "sk-role"}),
+            pytest.raises(RuntimeError, match="disabled"),
+        ):
+            await factory.get_default_model(ProviderRole.EXECUTION)
+
     async def test_get_default_no_enabled_raises(
         self, db: Database, factory: ModelProviderFactory
     ) -> None:

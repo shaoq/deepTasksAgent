@@ -1,11 +1,10 @@
 """API routes for run creation, detail, cancellation, approval, retry, and events."""
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from deeptasks.core.progress import ProgressCalculator
 from deeptasks.core.run_service import RunCreationError, RunService, RunStateError
-from deeptasks.schemas.enums import RunStatus
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -33,7 +32,8 @@ class RunResponse(BaseModel):
     """API response for a run."""
 
     id: str
-    task_id: str
+    plan_id: str | None = None
+    task_id: str | None = None
     status: str
     started_at: str | None = None
     finished_at: str | None = None
@@ -52,9 +52,13 @@ class RunListResponse(BaseModel):
 class RunCreateResponse(BaseModel):
     """API response for run creation."""
 
+    run_id: str
     plan_id: str
+    task_id: str | None = None
+    status: str
     runs: list[dict]
     primary_run_id: str | None = None
+    steps: list[dict] = Field(default_factory=list)
     created_at: str
 
 
@@ -74,13 +78,20 @@ def _get_progress_calculator(request: Request) -> ProgressCalculator:
 
 
 @router.post("/", response_model=RunCreateResponse, status_code=201)
-async def create_run(request: Request, data: RunCreateRequest) -> RunCreateResponse:
+async def create_run(
+    request: Request,
+    data: RunCreateRequest,
+    background_tasks: BackgroundTasks,
+) -> RunCreateResponse:
     """Create runs from an approved plan."""
     svc = _get_run_service(request)
     try:
         result = await svc.create_run_from_plan(data.plan_id)
     except RunCreationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from deeptasks.workers.local_runner import run_once
+
+    background_tasks.add_task(run_once, request.app.state.db, result["run_id"])
     return RunCreateResponse(**result)
 
 
@@ -97,7 +108,8 @@ async def get_run(request: Request, run_id: str) -> RunResponse:
 
     return RunResponse(
         id=run_data["id"],
-        task_id=run_data["task_id"],
+        plan_id=run_data.get("plan_id"),
+        task_id=run_data.get("task_id"),
         status=run_data["status"],
         started_at=run_data.get("started_at"),
         finished_at=run_data.get("finished_at"),
@@ -121,7 +133,8 @@ async def cancel_run(request: Request, run_id: str) -> RunResponse:
 
     return RunResponse(
         id=result["id"],
-        task_id=result["task_id"],
+        plan_id=result.get("plan_id"),
+        task_id=result.get("task_id"),
         status=result["status"],
         started_at=result.get("started_at"),
         finished_at=result.get("finished_at"),
@@ -143,21 +156,23 @@ async def approve_run(request: Request, run_id: str, data: ApprovalRequest) -> R
             raise HTTPException(status_code=404, detail="Run not found")
         return RunResponse(
             id=result["id"],
-            task_id=result["task_id"],
+            plan_id=result.get("plan_id"),
+            task_id=result.get("task_id"),
             status=result.get("status", ""),
             started_at=result.get("started_at"),
             finished_at=result.get("finished_at"),
             created_at=result["created_at"],
         )
     else:
-        result = run_data
+        result = await svc.approve_run(run_id)
 
     if not result:
         raise HTTPException(status_code=404, detail="Run not found")
 
     return RunResponse(
         id=result["id"],
-        task_id=result["task_id"],
+        plan_id=result.get("plan_id"),
+        task_id=result.get("task_id"),
         status=result.get("status", ""),
         started_at=result.get("started_at"),
         finished_at=result.get("finished_at"),
@@ -170,7 +185,7 @@ async def retry_run(request: Request, run_id: str, data: RetryRequest) -> RunRes
     """Retry a failed run by transitioning it back to queued."""
     svc = _get_run_service(request)
     try:
-        result = await svc.transition_run(run_id, RunStatus.QUEUED)
+        result = await svc.retry_run(run_id)
     except RunStateError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -179,7 +194,8 @@ async def retry_run(request: Request, run_id: str, data: RetryRequest) -> RunRes
 
     return RunResponse(
         id=result["id"],
-        task_id=result["task_id"],
+        plan_id=result.get("plan_id"),
+        task_id=result.get("task_id"),
         status=result["status"],
         started_at=result.get("started_at"),
         finished_at=result.get("finished_at"),

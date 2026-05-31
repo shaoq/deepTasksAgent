@@ -257,6 +257,28 @@ class TestEvidenceCollection:
         step_evidence = [e for e in result.evidence if e.source == "step"]
         assert len(step_evidence) >= 1
 
+    async def test_evidence_includes_step_output(
+        self,
+        db,
+        evaluation_service: EvaluationService,
+    ) -> None:
+        await seed_completed_run(db)
+        await db.conn.execute(
+            "UPDATE steps SET output = ? WHERE id = ?",
+            (
+                '{"output": "acceptance criteria met", "metadata": {"confidence": 0.95}}',
+                "step-1",
+            ),
+        )
+        await db.conn.commit()
+
+        result = await evaluation_service.evaluate("run-1")
+
+        step_output = [e for e in result.evidence if e.source == "step_output"]
+        assert len(step_output) == 1
+        assert "acceptance criteria met" in step_output[0].description
+        assert step_output[0].confidence == 0.95
+
     async def test_evidence_includes_facts(
         self,
         db,

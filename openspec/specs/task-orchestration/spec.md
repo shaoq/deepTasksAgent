@@ -1,56 +1,49 @@
-## Purpose
+## ADDED Requirements
 
-Define how DeepTasks creates runs from plans, schedules DAG task execution, emits lifecycle events, and handles cancellation, approval, and retry operations.
+### Requirement: Evaluator-driven recovery routing
+The system SHALL route completed step executions according to step-level evaluator recommendations while preserving existing run, step, dependency, approval, and event semantics.
 
-## Requirements
+#### Scenario: Step evaluates as success
+- **WHEN** a step evaluation returns `SUCCESS`
+- **THEN** the orchestrator SHALL mark the step completed and continue scheduling dependency-ready steps
 
-### Requirement: Run creation from plan
-The system SHALL create one execution run from an approved or execution-ready task plan and SHALL initialize task step records for every task node in the plan.
+#### Scenario: Step evaluates as execution error
+- **WHEN** a step evaluation returns `EXECUTION_ERROR` and retry attempts remain
+- **THEN** the orchestrator SHALL reset the same step for retry with the evaluator lesson included in the next execution context
 
-#### Scenario: Run starts from approved plan
-- **WHEN** the user starts a run for an approved plan
-- **THEN** the system SHALL create one run linked to the plan, initialize task step records, and begin scheduling ready task nodes
+#### Scenario: Step evaluates as input data error
+- **WHEN** a step evaluation returns `INPUT_DATA_ERROR` and input backtrack cycles remain
+- **THEN** the orchestrator SHALL reset the selected upstream predecessor steps and the current step for re-execution with the evaluator lesson included
 
-#### Scenario: Plan has multiple task nodes
-- **WHEN** an approved plan contains multiple task nodes
-- **THEN** the system SHALL create one run with multiple steps instead of creating one run per task node
+#### Scenario: Step evaluates as too complicated
+- **WHEN** a step evaluation returns `JOB_TOO_COMPLICATED_ERROR` and re-decomposition cycles remain
+- **THEN** the orchestrator SHALL request local task re-decomposition and schedule the replacement subgraph after validation
 
-### Requirement: DAG scheduling
-The system SHALL schedule task steps according to dependency edges, step statuses, and configured parallelism limits.
+### Requirement: Recovery limits
+The system SHALL enforce configured limits for execution retries, input backtracking, re-decomposition cycles, reasoning rounds, and step timeout.
 
-#### Scenario: Dependent task waits
-- **WHEN** a task step depends on an incomplete task step
-- **THEN** the scheduler SHALL NOT execute the dependent step until all required dependency steps complete successfully
+#### Scenario: Retry limit is exhausted
+- **WHEN** a step receives `EXECUTION_ERROR` after exhausting retry attempts
+- **THEN** the orchestrator SHALL mark the step failed and SHALL NOT retry it again automatically
 
-#### Scenario: Independent tasks are ready
-- **WHEN** multiple pending task steps have no incomplete dependencies
-- **THEN** the scheduler SHALL execute up to the configured parallelism limit
+#### Scenario: Input backtrack limit is exhausted
+- **WHEN** a step receives repeated `INPUT_DATA_ERROR` after exhausting backtrack cycles
+- **THEN** the orchestrator SHALL stop backtracking and route the current step to failure or execution-error handling
 
-### Requirement: Cancellation and retry
-The system SHALL allow local users to cancel running runs and retry failed task steps according to policy.
+#### Scenario: Re-decomposition limit is exhausted
+- **WHEN** a task receives `JOB_TOO_COMPLICATED_ERROR` after exhausting re-decomposition cycles
+- **THEN** the orchestrator SHALL mark the task failed with the final evaluator lesson
 
-#### Scenario: Run is cancelled
-- **WHEN** the user cancels a running run
-- **THEN** the system SHALL stop scheduling new task nodes and mark cancellable active steps as cancelled
+### Requirement: Recovery observability
+The system SHALL emit lifecycle events and persist metadata for every evaluator-driven recovery decision.
 
-#### Scenario: Failed step is retried
-- **WHEN** the user retries a failed step
-- **THEN** the system SHALL reset the step for another execution attempt without recreating the whole plan
+#### Scenario: Recovery action is selected
+- **WHEN** the orchestrator selects retry, backtrack, re-decomposition, or failure from an evaluation
+- **THEN** the system SHALL emit an event containing the workflow status, selected action, lesson, attempt count, and affected step or task identifiers
 
-### Requirement: Run lifecycle events
-The system SHALL emit events for run start, task start, progress, approval required, task completion, task failure, retry, cancellation, and run completion.
+### Requirement: Replacement subgraph lineage
+The system SHALL preserve lineage between a task replaced by local re-decomposition and the generated replacement task nodes.
 
-#### Scenario: Task completion event is emitted
-- **WHEN** a task node finishes successfully
-- **THEN** the system SHALL store a task completion event and update derived run progress
-
-#### Scenario: Run reaches terminal state
-- **WHEN** all task steps are terminal
-- **THEN** the system SHALL emit a run completion, failure, or cancellation event matching the final run status
-
-### Requirement: Run APIs
-The system SHALL expose API endpoints to create runs, inspect run details, stream or poll events, cancel runs, approve paused operations, and retry failed steps.
-
-#### Scenario: Run events are retrieved
-- **WHEN** the user requests run events
-- **THEN** the system SHALL return ordered events for the requested run
+#### Scenario: Task is replaced
+- **WHEN** local re-decomposition replaces a failed task node with a smaller subgraph
+- **THEN** the system SHALL retain the original task identifier or lineage metadata so later inspection can explain why replacement occurred

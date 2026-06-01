@@ -1,41 +1,45 @@
-## Purpose
+## ADDED Requirements
 
-Define how DeepTasks generates, validates, persists, retrieves, and approves structured task DAG plans.
+### Requirement: Information-preserving decomposition
+The system SHALL generate task DAGs that preserve the user's underlying intent, conversation context, constraints, data, examples, paths, formulas, assumptions, corrections, and expected deliverables without lossy summarization.
 
-## Requirements
+#### Scenario: User request contains specific constraints
+- **WHEN** a taskable request includes explicit constraints, examples, file paths, formulas, data values, or expected output details
+- **THEN** the generated plan SHALL preserve those details in task inputs, descriptions, expected outputs, or acceptance criteria
 
-### Requirement: Task DAG generation
-The system SHALL generate task plans as directed acyclic graphs with task nodes, dependencies, task types, executor hints, inputs, expected outputs, acceptance criteria, and risk metadata.
+#### Scenario: User corrects earlier context
+- **WHEN** the planning request includes prior conversation context and a later user correction or narrowed scope
+- **THEN** the generated plan SHALL reflect the latest correction and SHALL NOT rely on the superseded assumption
 
-#### Scenario: Plan dependencies are generated
-- **WHEN** a taskable request requires ordered work
-- **THEN** the generated plan SHALL include dependencies between task nodes and SHALL reject cycles
+### Requirement: Minimum necessary task decomposition
+The system SHALL create the fewest task nodes needed to satisfy the inferred intent while preserving dependency boundaries and verifiable acceptance criteria.
 
-#### Scenario: Dependency representations disagree
-- **WHEN** a generated plan includes dependency edges that contradict task-node dependency lists
-- **THEN** the system SHALL reject the plan instead of persisting an ambiguous DAG
+#### Scenario: Request can be completed by one executor
+- **WHEN** a request can be completed as one coherent task without losing verifiability
+- **THEN** the generated plan SHALL contain a single task node with no artificial dependencies
 
-### Requirement: Plan persistence
-The system SHALL persist generated plans, original user input, intent analysis references, plan assumptions, plan risk metadata, task nodes, dependency edges, executor hints, inputs, expected outputs, acceptance criteria, and approval state.
+#### Scenario: Request requires distinct phases
+- **WHEN** a request requires distinct phases with different inputs, outputs, risks, or executor capabilities
+- **THEN** the generated plan SHALL split those phases into separate dependency-linked task nodes
 
-#### Scenario: Plan is retrieved
-- **WHEN** the user requests a stored plan
-- **THEN** the system SHALL return the plan metadata, original input, intent analysis, task nodes, dependency edges, status, and approval state
+### Requirement: Executor-aware planning
+The system SHALL select executor hints from currently available executor types and capability tags while keeping the generated plan independent of any chat2graph-specific expert model.
 
-#### Scenario: Rich task node fields are retrieved
-- **WHEN** a stored plan contains task nodes with executor hints, inputs, expected outputs, acceptance criteria, and risk metadata
-- **THEN** the plan response SHALL include those fields without dropping or replacing them with defaults
+#### Scenario: Complex task needs agentic execution
+- **WHEN** a task requires iterative tool use, file context, skills, or subagent delegation
+- **THEN** the generated task node SHALL include a Deep Agents-compatible executor hint and explain the capability reason
 
-### Requirement: Plan approval
-The system SHALL allow a local user to approve a generated plan before execution when confidence or policy requires approval.
+#### Scenario: chat2graph expert concepts are not used
+- **WHEN** the planner generates task nodes
+- **THEN** the plan SHALL use DeepTasks executor hints and SHALL NOT require chat2graph `assigned_expert` fields or chat2graph runtime objects
 
-#### Scenario: Plan waits for approval
-- **WHEN** a generated plan is not execution-ready due to confidence or policy
-- **THEN** the system SHALL keep the plan in a non-running state until approval is recorded
+### Requirement: Local task re-decomposition
+The system SHALL support re-decomposing an individual failed task node into a replacement subgraph using the original task, upstream context, failed result, evaluator lesson, and bounded re-decomposition cycle count.
 
-### Requirement: Planner API
-The system SHALL expose API endpoints for intent analysis, plan creation, plan retrieval, and plan approval.
+#### Scenario: Task is too complicated
+- **WHEN** the evaluator routes a step as `JOB_TOO_COMPLICATED_ERROR` and re-decomposition cycles remain
+- **THEN** the planner SHALL generate a smaller replacement DAG for that task without replanning the entire original user request
 
-#### Scenario: Plan creation from user input
-- **WHEN** the user submits taskable input to create a plan
-- **THEN** the system SHALL store and return a normalized plan with task nodes and dependency information
+#### Scenario: Replacement DAG is invalid
+- **WHEN** local re-decomposition produces cyclic dependencies or invalid task references
+- **THEN** the system SHALL reject the replacement DAG and preserve the previous persisted plan state

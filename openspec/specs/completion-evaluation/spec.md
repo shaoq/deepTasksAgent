@@ -1,37 +1,45 @@
-## Purpose
+## ADDED Requirements
 
-Define how DeepTasks evaluates whether a run is complete, what evidence supports the judgment, and how evaluation records are persisted for later retrieval.
+### Requirement: Step-level reasoning evaluation
+The system SHALL evaluate individual step execution results against the task goal, inputs, upstream evidence, expected outputs, acceptance criteria, artifacts, facts, tool errors, and executor metadata.
 
-## Requirements
+#### Scenario: Step finishes execution
+- **WHEN** an executor returns a result for a task step
+- **THEN** the system SHALL produce or record a step-level evaluation before routing the step to terminal success, retry, backtrack, or re-decomposition
 
-### Requirement: Evidence-based evaluation
-The system SHALL evaluate run completion using persisted task statuses, acceptance criteria, expected outputs, step results, events, facts, artifacts, executor evidence, and optional LLM review.
+#### Scenario: Evaluation is disabled
+- **WHEN** step-level evaluation is disabled by configuration
+- **THEN** the system SHALL route the step using the executor success flag and SHALL record that evaluator routing was skipped
 
-#### Scenario: Completed run is evaluated
-- **WHEN** a run reaches a terminal state
-- **THEN** the system SHALL produce an evaluation containing completion score, quality score, evidence, missing items, residual risks, and recommendation
+### Requirement: Four-state workflow status
+The system SHALL classify evaluated step results into exactly one workflow status: `SUCCESS`, `EXECUTION_ERROR`, `INPUT_DATA_ERROR`, or `JOB_TOO_COMPLICATED_ERROR`.
 
-#### Scenario: Step output provides evidence
-- **WHEN** a completed step has normalized output, facts, artifacts, or confidence metadata
-- **THEN** the evaluation SHALL include that persisted data as evidence
+#### Scenario: Multiple error patterns are present
+- **WHEN** an evaluation detects multiple possible status categories
+- **THEN** the evaluator SHALL apply the priority order `EXECUTION_ERROR`, `INPUT_DATA_ERROR`, `JOB_TOO_COMPLICATED_ERROR`, then `SUCCESS`
 
-### Requirement: Evaluation persistence
-The system SHALL persist evaluations as immutable records linked to plans, runs, task steps, and evidence references.
+#### Scenario: Input data is intentionally absent
+- **WHEN** a step is designed to run without upstream input information
+- **THEN** the evaluator SHALL NOT classify the result as `INPUT_DATA_ERROR` solely because upstream input is empty
 
-#### Scenario: Evaluation is retrieved later
-- **WHEN** the user requests a previous run evaluation
-- **THEN** the system SHALL return the stored evaluation without recomputing it by default
+### Requirement: Evaluation lesson and routing recommendation
+The system SHALL produce a lesson and routing recommendation for every evaluated non-success step so orchestration can retry, backtrack, re-decompose, or fail with explicit reasoning.
 
-### Requirement: Missing item detection
-The system SHALL identify acceptance criteria or expected outputs that lack supporting persisted evidence.
+#### Scenario: Execution error is detected
+- **WHEN** the evaluator returns `EXECUTION_ERROR`
+- **THEN** the evaluation SHALL include a lesson suitable for retrying the current step or explaining final failure
 
-#### Scenario: Acceptance criterion is unmet
-- **WHEN** an acceptance criterion has no matching completed step, artifact, fact, executor output, or evaluator evidence
-- **THEN** the evaluation SHALL include it in missing items
+#### Scenario: Input data error is detected
+- **WHEN** the evaluator returns `INPUT_DATA_ERROR`
+- **THEN** the evaluation SHALL identify the input evidence or upstream step information that should be reconsidered when available
 
-### Requirement: Recommendation
-The system SHALL recommend one of complete, continue, or needs_review based on evaluation scores, missing items, failures, and risks.
+#### Scenario: Job is too complicated
+- **WHEN** the evaluator returns `JOB_TOO_COMPLICATED_ERROR`
+- **THEN** the evaluation SHALL include a lesson describing how the task should be decomposed into smaller work
 
-#### Scenario: Run needs review
-- **WHEN** a run completed with low confidence or unresolved risk
-- **THEN** the evaluation SHALL recommend needs_review
+### Requirement: Step evaluation persistence
+The system SHALL persist step-level evaluation status, evaluation text, lesson, routing recommendation, confidence, and evidence references linked to the run and step.
+
+#### Scenario: User inspects a run
+- **WHEN** the user retrieves run details or run events after an evaluated step
+- **THEN** the system SHALL expose the evaluation status, lesson, and selected routing action for that step

@@ -1,16 +1,21 @@
 """Deep Agents-backed executor adapter for complex multi-step task nodes.
 
-Constructs an agent with configured model, tools, skills, permissions,
-and task context. Wraps the Deep Agents runtime behind the common
-executor result contract.
+Constructs a LangGraph agent with configured model, tools, skills,
+permissions, and task context. Wraps the Deep Agents runtime behind
+the common executor result contract.
 """
+
+from __future__ import annotations
 
 import logging
 from datetime import datetime
 from typing import Any
 
-from deeptasks.integrations.factory import ModelProviderFactory
-from deeptasks.integrations.providers import ChatMessage
+from deeptasks.core.bridges.agent_factory import build_execution_context, format_context_as_prompt
+from deeptasks.core.bridges.model_bridge import ModelBridgeError, resolve_langchain_model
+from deeptasks.core.bridges.policy_bridge import map_policy_to_agent_config
+from deeptasks.core.bridges.skill_bridge import resolve_skill_context
+from deeptasks.core.bridges.tool_bridge import convert_tool_configs
 from deeptasks.schemas.enums import EventType
 from deeptasks.schemas.executor import ExecutorResult
 from deeptasks.schemas.policy import ExecutionPolicy
@@ -23,23 +28,25 @@ logger = logging.getLogger(__name__)
 _DEEP_AGENT_SYSTEM_PROMPT = """You are a Deep Agent — an autonomous task executor.
 
 Given a task description and context, execute the task step by step:
-1. Analyze the task requirements
-2. Plan your approach
-3. Execute each step
-4. Report results clearly
+1. Analyze the task requirements and acceptance criteria
+2. Plan your approach using available tools and skills
+3. Execute each step systematically
+4. Validate results against acceptance criteria
+5. Report results clearly with facts and artifacts
 
-Available tools and skills will be provided in the task context.
 Work systematically and report progress as you go.
+When upstream outputs, artifacts, or facts are provided, use them as inputs.
+When prior lessons are provided, learn from past failures.
 
-Return a structured summary of what you did and what you found."""
+Return a structured summary of what you did, what you found, and any artifacts produced."""
 
 
 class DeepAgentAdapter:
-    """Executor adapter that uses the model provider factory for complex tasks.
+    """Executor adapter that uses LangGraph for complex task execution.
 
-    The Deep Agent constructs a multi-turn conversation with the model,
-    providing task context, available tools/skills, and tracking the
-    execution through events.
+    Constructs a LangGraph-based agent with configured model, tools,
+    skills, and permissions mapped from DeepTasks configuration.
+    Falls back gracefully when LangChain/LangGraph is unavailable.
     """
 
     def __init__(self, db: Database) -> None:
@@ -49,6 +56,9 @@ class DeepAgentAdapter:
     async def execute(self, input_data: dict[str, Any], policy: ExecutionPolicy) -> ExecutorResult:
         """Execute a complex task using Deep Agents orchestration.
 
+        Constructs the agent with model, tools, skills, permissions,
+        and a self-contained execution context.
+
         Args:
             input_data: Task context including description, tools, skills.
             policy: The execution policy to enforce.
@@ -57,60 +67,37 @@ class DeepAgentAdapter:
             ExecutorResult with the agent's output.
         """
         started = datetime.now()
-        task_description = input_data.get("task_description", "")
         run_id = input_data.get("run_id", "")
         step_id = input_data.get("step_id", "")
+        task_description = input_data.get("task_description", "")
 
         try:
-            factory = ModelProviderFactory(self._db)
-            model = await factory.get_default_model(ProviderRole.EXECUTION)
-        except RuntimeError:
+            model = await resolve_langchain_model(self._db, ProviderRole.EXECUTION)
+        except ModelBridgeError as exc:
             return ExecutorResult(
                 executor_name="deep-agent",
                 success=False,
-                error="No enabled model provider available for execution",
+                error=f"Unsupported runtime: {exc}",
+                metadata={"unsupported_runtime": True, "reason": str(exc)},
                 started_at=started,
                 finished_at=datetime.now(),
             )
 
-        context_parts = [
-            f"Task: {task_description}",
-        ]
+        context = self._build_context(input_data)
+        prompt = format_context_as_prompt(context)
+        agent_config = map_policy_to_agent_config(policy)
 
-        tools = input_data.get("available_tools", [])
-        if tools:
-            context_parts.append(f"Available tools: {', '.join(tools)}")
-
-        skills = input_data.get("available_skills", [])
-        if skills:
-            context_parts.append(f"Available skills: {', '.join(skills)}")
-
-        extra_context = input_data.get("context", {})
-        if extra_context:
-            import json
-
-            context_parts.append(f"Additional context: {json.dumps(extra_context)}")
-
-        messages = [
-            ChatMessage(role="system", content=_DEEP_AGENT_SYSTEM_PROMPT),
-            ChatMessage(role="user", content="\n".join(context_parts)),
-        ]
+        if run_id:
+            await self._event_store.append(
+                run_id=run_id,
+                event_type=EventType.PROGRESS.value,
+                payload={"message": "Deep Agent execution started", "step_id": step_id},
+                step_id=step_id or None,
+            )
 
         try:
-            if run_id:
-                await self._event_store.append(
-                    run_id=run_id,
-                    event_type=EventType.PROGRESS.value,
-                    payload={
-                        "message": "Deep Agent execution started",
-                        "step_id": step_id,
-                    },
-                    step_id=step_id or None,
-                )
-
-            response = await model.chat(messages, temperature=0.3, max_tokens=4096)
-
-            output = response.get("content", "")
+            tools = await self._resolve_tools(input_data)
+            result = await self._invoke_agent(model, prompt, tools, agent_config)
 
             if run_id:
                 await self._event_store.append(
@@ -118,26 +105,15 @@ class DeepAgentAdapter:
                     event_type=EventType.PROGRESS.value,
                     payload={
                         "message": "Deep Agent execution completed",
-                        "output_preview": output[:200] if output else "",
+                        "output_preview": (result.output or "")[:200],
                         "step_id": step_id,
                     },
                     step_id=step_id or None,
                 )
 
-            return ExecutorResult(
-                executor_name="deep-agent",
-                success=True,
-                output=output,
-                metadata={
-                    "model": response.get("model", "unknown"),
-                    "executor_type": "deep_agent",
-                },
-                started_at=started,
-                finished_at=datetime.now(),
-            )
+            return result
         except Exception as exc:
             logger.error("Deep Agent execution failed: %s", exc)
-
             if run_id:
                 await self._event_store.append(
                     run_id=run_id,
@@ -149,7 +125,6 @@ class DeepAgentAdapter:
                     },
                     step_id=step_id or None,
                 )
-
             return ExecutorResult(
                 executor_name="deep-agent",
                 success=False,
@@ -157,3 +132,144 @@ class DeepAgentAdapter:
                 started_at=started,
                 finished_at=datetime.now(),
             )
+
+    def _build_context(self, input_data: dict[str, Any]) -> dict[str, Any]:
+        """Build the execution context from input data."""
+        return build_execution_context(
+            task_description=input_data.get("task_description", ""),
+            inputs=input_data.get("inputs"),
+            upstream_outputs=input_data.get("upstream_outputs"),
+            upstream_artifacts=input_data.get("upstream_artifacts"),
+            upstream_facts=input_data.get("upstream_facts"),
+            acceptance_criteria=input_data.get("acceptance_criteria"),
+            prior_lessons=input_data.get("prior_lessons"),
+            available_tools=input_data.get("available_tools"),
+            available_skills=input_data.get("available_skills"),
+            expected_outputs=input_data.get("expected_outputs"),
+        )
+
+    async def _resolve_tools(self, input_data: dict[str, Any]) -> list:
+        """Resolve available tools from configuration."""
+        tool_names = input_data.get("available_tools", [])
+        if not tool_names:
+            return []
+
+        from deeptasks.core.tool_service import ToolService
+
+        service = ToolService(self._db)
+        all_configs = await service.list_all()
+        matching = [
+            tc.model_dump()
+            for tc in all_configs
+            if tc.name in tool_names and tc.enabled
+        ]
+        return convert_tool_configs(matching)
+
+    async def _invoke_agent(
+        self,
+        model: Any,
+        prompt: str,
+        tools: list,
+        agent_config: dict[str, Any],
+    ) -> ExecutorResult:
+        """Invoke the LangGraph agent or fall back to direct model call."""
+        started = datetime.now()
+
+        try:
+            return await self._invoke_langgraph_agent(model, prompt, tools, agent_config, started)
+        except ImportError:
+            logger.info("LangGraph not available; falling back to direct model invocation")
+            return await self._invoke_direct_model(model, prompt, started)
+        except Exception as exc:
+            logger.warning("LangGraph agent failed: %s; falling back to direct model", exc)
+            return await self._invoke_direct_model(model, prompt, started)
+
+    async def _invoke_langgraph_agent(
+        self,
+        model: Any,
+        prompt: str,
+        tools: list,
+        agent_config: dict[str, Any],
+        started: datetime,
+    ) -> ExecutorResult:
+        """Invoke a LangGraph create_react_agent with tools."""
+        from langgraph.prebuilt import create_react_agent
+
+        agent = create_react_agent(model, tools or [])
+
+        result = await agent.ainvoke(
+            {"messages": [("system", _DEEP_AGENT_SYSTEM_PROMPT), ("user", prompt)]},
+            config={"recursion_limit": agent_config.get("limits", {}).get("max_steps", 50)},
+        )
+
+        return self._normalize_agent_result(result, started)
+
+    async def _invoke_direct_model(
+        self,
+        model: Any,
+        prompt: str,
+        started: datetime,
+    ) -> ExecutorResult:
+        """Fall back to direct model invocation without LangGraph."""
+        messages = [
+            {"role": "system", "content": _DEEP_AGENT_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        response = await model.ainvoke(messages)
+
+        output = ""
+        artifacts: list[dict[str, Any]] = []
+        facts: list[dict[str, Any]] = []
+
+        if hasattr(response, "content"):
+            output = response.content
+        elif isinstance(response, dict):
+            output = response.get("content", str(response))
+
+        return ExecutorResult(
+            executor_name="deep-agent",
+            success=True,
+            output=output,
+            artifacts=artifacts,
+            facts=facts,
+            metadata={"executor_type": "deep_agent", "invocation": "direct_model"},
+            started_at=started,
+            finished_at=datetime.now(),
+        )
+
+    def _normalize_agent_result(
+        self,
+        result: Any,
+        started: datetime,
+    ) -> ExecutorResult:
+        """Normalize a LangGraph agent result into ExecutorResult."""
+        output = ""
+        artifacts: list[dict[str, Any]] = []
+        facts: list[dict[str, Any]] = []
+        metadata: dict[str, Any] = {"executor_type": "deep_agent", "invocation": "langgraph"}
+
+        messages = result.get("messages", []) if isinstance(result, dict) else []
+
+        for msg in messages:
+            msg_type = getattr(msg, "type", "") if hasattr(msg, "type") else ""
+            content = getattr(msg, "content", "") if hasattr(msg, "content") else str(msg)
+
+            if msg_type == "ai":
+                output = content if isinstance(content, str) else str(content)
+            elif msg_type == "tool":
+                artifacts.append({
+                    "name": getattr(msg, "name", "tool_result"),
+                    "artifact_type": "tool_output",
+                    "content": content if isinstance(content, str) else str(content),
+                })
+
+        return ExecutorResult(
+            executor_name="deep-agent",
+            success=True,
+            output=output,
+            artifacts=artifacts,
+            facts=facts,
+            metadata=metadata,
+            started_at=started,
+            finished_at=datetime.now(),
+        )

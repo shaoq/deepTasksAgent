@@ -13,6 +13,9 @@ dependencies = [
     "pydantic>=2.10,<3",
     "pydantic-settings>=2.7,<3",
     "aiosqlite>=0.20,<1",
+    "langgraph>=0.2,<1",
+    "langchain-core>=0.3,<1",
+    "langchain-openai>=0.3,<1",
 ]
 
 [project.optional-dependencies]

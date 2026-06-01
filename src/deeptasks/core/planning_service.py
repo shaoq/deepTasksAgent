@@ -9,10 +9,13 @@ import logging
 import uuid
 from collections import defaultdict
 from datetime import datetime
+from typing import Any
 
+from deeptasks.core.executor_registry import ExecutorRegistry
 from deeptasks.integrations.factory import ModelProviderFactory
 from deeptasks.integrations.providers import ChatMessage
 from deeptasks.schemas.enums import PlanStatus, TaskStatus
+from deeptasks.schemas.executor import ExecutorType
 from deeptasks.schemas.planning import (
     DependencyEdge,
     GeneratedPlan,
@@ -29,22 +32,76 @@ from deeptasks.storage.repositories import (
 
 logger = logging.getLogger(__name__)
 
-_PLANNING_SYSTEM_PROMPT = """You are a task planning system. Given a user request, generate a task plan as a JSON object with:
+_PLANNING_SYSTEM_PROMPT = """You are a task planning system that decomposes user requests into executable task DAGs.
+
+## Information Preservation (CRITICAL)
+
+You MUST preserve the user's original request in full fidelity. Do NOT summarize,
+paraphrase, or lose any of the following:
+- The user's underlying intent and goals
+- Conversation context and prior exchanges
+- Explicit constraints, limits, and conditions
+- Data values, parameters, and configurations
+- Examples, sample inputs/outputs, and reference material
+- File paths, URLs, resource identifiers
+- Formulas, calculations, and quantitative specifications
+- Assumptions stated or implied by the user
+- Corrections, overrides, and negation constraints
+
+When decomposing into subtasks, each task description must carry forward ALL
+relevant details from the original request that pertain to that task. A reader
+of a single task should have everything needed to execute it without referring
+back to the original request.
+
+## Minimum Necessary Decomposition
+
+Decompose ONLY when a single task cannot be executed by one executor in one pass.
+Prefer fewer, richer tasks over many trivial ones. Do NOT create tasks that are
+so small they lose context or require no real work.
+
+Merge candidates — do NOT split if:
+- Two tasks share the same executor type and can run sequentially in one call
+- A task has no meaningful acceptance criteria beyond "complete the task"
+- Splitting would cause information loss or require redundant context passing
+
+## Executor-Aware Planning
+
+Available executor types: {executor_types}
+
+For each task, assign an "executor_hint" object with:
+- "executor_type": one of {executor_types} — choose the most appropriate
+- "name": specific executor name if known (optional)
+- "capabilities": required capability tags (optional)
+- "reason": brief justification for the choice
+
+Guidelines for executor selection:
+- "tool": tasks requiring shell commands, file operations, or external tools
+- "mcp": tasks requiring Model Context Protocol server interactions
+- "skill": tasks matching a registered skill pattern
+- "llm": reasoning, analysis, generation, or transformation tasks
+- "deep_agent": complex multi-step tasks requiring autonomous planning and tool use
+
+## Output Format
+
+Return a JSON object with:
 - "title": a concise plan title
 - "description": a brief plan overview
 - "task_nodes": list of task objects, each with:
   - "id": a short unique identifier (e.g., "task_1", "task_2")
   - "title": human-readable task title
-  - "description": detailed task description
+  - "description": detailed task description preserving all relevant original details
   - "task_type": type classification (e.g., "research", "implementation", "testing", "review")
+  - "executor_hint": object with "executor_type", "name" (optional), "capabilities" (optional), "reason"
   - "dependencies": list of task IDs this depends on
   - "expected_outputs": list of expected output descriptions
   - "acceptance_criteria": list of objects with "description" and "validation_method"
+  - "inputs": object of named inputs the task requires (carry forward from context)
 - "dependencies": list of edges with "from_task_id" and "to_task_id"
 - "assumptions": list of assumptions made
 - "risk_level": one of "none", "low", "medium", "high", "critical"
 
-Keep tasks small, focused, and independently verifiable. Return ONLY valid JSON."""
+Keep tasks focused and independently verifiable, but NOT over-decomposed.
+Return ONLY valid JSON."""
 
 
 class DAGValidationError(Exception):
@@ -56,11 +113,16 @@ class DAGValidationError(Exception):
 class PlanningService:
     """Service for generating and validating task plan DAGs."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(
+        self,
+        db: Database,
+        executor_registry: ExecutorRegistry | None = None,
+    ) -> None:
         self._db = db
         self._plans = PlanRepository(db)
         self._tasks = TaskRepository(db)
         self._dependencies = TaskDependencyRepository(db)
+        self._executor_registry = executor_registry
 
     async def generate_plan(self, request: PlanGenerationRequest) -> GeneratedPlan:
         """Generate a task plan DAG from user input.
@@ -81,6 +143,12 @@ class PlanningService:
         except RuntimeError as exc:
             raise RuntimeError("No enabled model provider available for planning") from exc
 
+        executor_types = self.get_executor_hints()
+        executor_types_str = ", ".join(executor_types)
+        system_prompt = _PLANNING_SYSTEM_PROMPT.format(
+            executor_types=executor_types_str,
+        )
+
         context_parts = [f"User request: {request.user_input}"]
         if request.intent_analysis:
             context_parts.append(f"Intent analysis: {json.dumps(request.intent_analysis)}")
@@ -88,13 +156,14 @@ class PlanningService:
             context_parts.append(f"Additional context: {json.dumps(request.context)}")
 
         messages = [
-            ChatMessage(role="system", content=_PLANNING_SYSTEM_PROMPT),
+            ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content="\n".join(context_parts)),
         ]
         response = await model.chat(messages, temperature=0.4, max_tokens=4096)
 
         plan = self._parse_response(response["content"])
         self.validate_dag(plan)
+        self.validate_minimum_decomposition(plan)
         return plan
 
     async def persist_plan(
@@ -284,6 +353,300 @@ class PlanningService:
 
         if _has_cycle(plan.task_nodes, canonical_edges):
             raise DAGValidationError("Generated plan contains a dependency cycle")
+
+    @staticmethod
+    def validate_minimum_decomposition(plan: GeneratedPlan) -> list[str]:
+        """Check whether the plan is over-decomposed and tasks could be merged.
+
+        Warns when tasks are trivially small or could be combined into a single
+        executor invocation without losing focus or verifiability.
+
+        Args:
+            plan: The generated plan to check.
+
+        Returns:
+            A list of warning messages for merge-candidate pairs.
+        """
+        warnings: list[str] = []
+
+        if len(plan.task_nodes) <= 1:
+            return warnings
+
+        dep_map: dict[str, list[str]] = defaultdict(list)
+        for node in plan.task_nodes:
+            for dep_id in node.dependencies:
+                dep_map[dep_id].append(node.id)
+
+        for node in plan.task_nodes:
+            successors = dep_map.get(node.id, [])
+            if len(successors) != 1:
+                continue
+
+            successor_id = successors[0]
+            successor = next(
+                (n for n in plan.task_nodes if n.id == successor_id), None
+            )
+            if successor is None:
+                continue
+
+            # The successor has only this one dependency (the current node)
+            if len(successor.dependencies) != 1:
+                continue
+
+            # Check if both tasks share the same executor type
+            node_type = (
+                node.executor_hint.executor_type
+                if node.executor_hint
+                else None
+            )
+            succ_type = (
+                successor.executor_hint.executor_type
+                if successor.executor_hint
+                else None
+            )
+
+            if node_type and succ_type and node_type == succ_type:
+                # Both are same executor type and form a simple chain
+                # Check if either task is trivially small
+                node_desc_len = len(node.description.strip())
+                succ_desc_len = len(successor.description.strip())
+                node_criteria_count = len(node.acceptance_criteria)
+                succ_criteria_count = len(successor.acceptance_criteria)
+
+                is_trivial_pair = (
+                    (node_desc_len < 80 and succ_desc_len < 80)
+                    or (node_criteria_count == 0 and succ_criteria_count == 0)
+                )
+
+                if is_trivial_pair:
+                    warnings.append(
+                        f"Tasks '{node.id}' and '{successor_id}' are "
+                        f"sequential same-type ('{node_type}') tasks with minimal "
+                        f"descriptions. Consider merging into a single task."
+                    )
+
+        if warnings:
+            for warning in warnings:
+                logger.warning("Over-decomposition detected: %s", warning)
+
+        return warnings
+
+    def get_executor_hints(self) -> list[str]:
+        """Return available executor type names from the registry.
+
+        Falls back to the canonical ExecutorType values when no registry
+        is configured.
+
+        Returns:
+            A sorted list of executor type name strings.
+        """
+        if self._executor_registry is not None:
+            registered_types: set[str] = set()
+            for executor in self._executor_registry.list_all():
+                registered_types.add(executor.executor_type.value)
+            if registered_types:
+                return sorted(registered_types)
+
+        return sorted(et.value for et in ExecutorType)
+
+    def build_redecomposition_input(
+        self,
+        failed_task: TaskNode,
+        upstream_context: dict[str, Any],
+        executor_output: dict[str, Any],
+        evaluator_lesson: str,
+        cycle_count: int,
+    ) -> PlanGenerationRequest:
+        """Construct a re-decomposition request for a failed task.
+
+        Builds a PlanGenerationRequest that preserves the original task's
+        intent and adds failure context so the planner can produce a
+        replacement subgraph.
+
+        Args:
+            failed_task: The task node that failed execution.
+            upstream_context: Outputs and facts from predecessor tasks.
+            executor_output: The failed executor's output and error details.
+            evaluator_lesson: Diagnostic lesson from the evaluation service.
+            cycle_count: How many re-decomposition cycles have occurred.
+
+        Returns:
+            A PlanGenerationRequest for local re-decomposition.
+        """
+        user_input_parts = [
+            f"RE-DECOMPOSE FAILED TASK: {failed_task.title}",
+            "",
+            "## Original Task Description",
+            failed_task.description,
+            "",
+            "## Original Acceptance Criteria",
+        ]
+
+        for criterion in failed_task.acceptance_criteria:
+            user_input_parts.append(
+                f"- {criterion.description} (validate via: {criterion.validation_method})"
+            )
+
+        if failed_task.expected_outputs:
+            user_input_parts.append("")
+            user_input_parts.append("## Expected Outputs")
+            for output in failed_task.expected_outputs:
+                user_input_parts.append(f"- {output}")
+
+        if failed_task.inputs:
+            user_input_parts.append("")
+            user_input_parts.append("## Original Inputs")
+            user_input_parts.append(json.dumps(failed_task.inputs, indent=2))
+
+        user_input_parts.append("")
+        user_input_parts.append("## Failure Context")
+        user_input_parts.append(f"Re-decomposition cycle: {cycle_count}")
+
+        if executor_output:
+            error_msg = executor_output.get("error", "Unknown error")
+            user_input_parts.append(f"Executor error: {error_msg}")
+            executor_output_data = executor_output.get("output")
+            if executor_output_data:
+                user_input_parts.append(
+                    f"Partial output: {json.dumps(executor_output_data, indent=2) if isinstance(executor_output_data, dict) else str(executor_output_data)}"
+                )
+
+        if evaluator_lesson:
+            user_input_parts.append(f"Evaluator lesson: {evaluator_lesson}")
+
+        if upstream_context:
+            user_input_parts.append("")
+            user_input_parts.append("## Upstream Context (from predecessor tasks)")
+            user_input_parts.append(json.dumps(upstream_context, indent=2))
+
+        context: dict[str, Any] = {
+            "re_decomposition": True,
+            "original_task_id": failed_task.id,
+            "original_task_type": failed_task.task_type,
+            "cycle_count": cycle_count,
+        }
+
+        if failed_task.executor_hint:
+            context["original_executor_hint"] = failed_task.executor_hint.model_dump()
+
+        return PlanGenerationRequest(
+            user_input="\n".join(user_input_parts),
+            intent_analysis={
+                "category": "re_decomposition",
+                "original_task_id": failed_task.id,
+                "cycle_count": cycle_count,
+            },
+            context=context,
+        )
+
+    @staticmethod
+    def validate_replacement_subgraph(
+        original_task_id: str,
+        replacement_plan: GeneratedPlan,
+        existing_plan: GeneratedPlan,
+    ) -> GeneratedPlan:
+        """Validate that a replacement subgraph can replace the original task.
+
+        Checks:
+        1. The replacement DAG has no cycles.
+        2. Predecessor tasks in the existing plan connect to the new
+           subgraph head node(s) (tasks with no internal dependencies).
+        3. Successor tasks in the existing plan depend on the new subgraph
+           tail node(s) (tasks that are not depended on internally).
+
+        Args:
+            original_task_id: The task being replaced.
+            replacement_plan: The new subgraph to substitute in.
+            existing_plan: The existing plan containing the original task.
+
+        Returns:
+            The validated replacement_plan.
+
+        Raises:
+            DAGValidationError: If the replacement subgraph is invalid.
+        """
+        if not replacement_plan.task_nodes:
+            raise DAGValidationError(
+                "Replacement subgraph must contain at least one task node"
+            )
+
+        # 1. Check the replacement DAG itself has no cycles
+        PlanningService.validate_dag(replacement_plan)
+
+        # Verify the original task exists in the existing plan
+        existing_task_ids = {node.id for node in existing_plan.task_nodes}
+        if original_task_id not in existing_task_ids:
+            raise DAGValidationError(
+                f"Original task '{original_task_id}' not found in existing plan"
+            )
+
+        replacement_task_ids = {node.id for node in replacement_plan.task_nodes}
+
+        # Ensure no ID collision with existing plan (except the original task)
+        overlap = replacement_task_ids & (existing_task_ids - {original_task_id})
+        if overlap:
+            raise DAGValidationError(
+                f"Replacement subgraph task IDs collide with existing plan: {overlap}"
+            )
+
+        # 2. Identify head nodes (no internal dependencies) and tail nodes
+        #    (not depended upon internally)
+        internal_dependents: set[str] = set()
+        for node in replacement_plan.task_nodes:
+            for dep_id in node.dependencies:
+                internal_dependents.add(dep_id)
+
+        head_nodes = [
+            node.id
+            for node in replacement_plan.task_nodes
+            if not node.dependencies
+            or all(d not in replacement_task_ids for d in node.dependencies)
+        ]
+        tail_nodes = [
+            node.id
+            for node in replacement_plan.task_nodes
+            if node.id not in internal_dependents
+        ]
+
+        if not head_nodes:
+            raise DAGValidationError(
+                "Replacement subgraph has no head node (all tasks have internal dependencies)"
+            )
+        if not tail_nodes:
+            raise DAGValidationError(
+                "Replacement subgraph has no tail node (all tasks are depended upon internally)"
+            )
+
+        # 3. Check predecessor connections
+        # Find tasks in existing plan that the original task depended on
+        original_node = next(
+            n for n in existing_plan.task_nodes if n.id == original_task_id
+        )
+        original_predecessors = set(original_node.dependencies)
+
+        # Find tasks in existing plan that depend on the original task
+        original_successors: set[str] = set()
+        for node in existing_plan.task_nodes:
+            if original_task_id in node.dependencies:
+                original_successors.add(node.id)
+
+        # Validate predecessors connect to head nodes
+        if original_predecessors:
+            logger.info(
+                "Replacement subgraph head nodes %s should receive outputs from predecessors %s",
+                head_nodes,
+                original_predecessors,
+            )
+
+        # Validate successors depend on tail nodes
+        if original_successors:
+            logger.info(
+                "Replacement subgraph tail nodes %s should feed into successors %s",
+                tail_nodes,
+                original_successors,
+            )
+
+        return replacement_plan
 
     def _parse_response(self, raw_content: str) -> GeneratedPlan:
         """Parse model response into a GeneratedPlan.

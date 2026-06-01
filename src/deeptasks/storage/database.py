@@ -173,6 +173,24 @@ CREATE TABLE IF NOT EXISTS skill_records (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS step_evaluations (
+    id TEXT PRIMARY KEY,
+    step_id TEXT NOT NULL REFERENCES steps(id),
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    workflow_status TEXT NOT NULL,
+    evaluation_text TEXT NOT NULL DEFAULT '',
+    lesson_summary TEXT NOT NULL DEFAULT '',
+    lesson_details TEXT NOT NULL DEFAULT '',
+    lesson_suggested_fix TEXT NOT NULL DEFAULT '',
+    recommended_action TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 1.0,
+    evidence_references TEXT NOT NULL DEFAULT '[]',
+    evaluator_skipped INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (step_id) REFERENCES steps(id),
+    FOREIGN KEY (run_id) REFERENCES runs(id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_plan_id ON tasks(plan_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_node_id ON tasks(plan_id, node_id);
 CREATE INDEX IF NOT EXISTS idx_task_dependencies_plan_id ON task_dependencies(plan_id);
@@ -185,6 +203,7 @@ CREATE INDEX IF NOT EXISTS idx_events_run_id ON events(run_id);
 CREATE INDEX IF NOT EXISTS idx_facts_run_id ON facts(run_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_run_id ON artifacts(run_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_step_id ON artifacts(step_id);
+CREATE INDEX IF NOT EXISTS idx_step_evaluations_step_id ON step_evaluations(step_id);
 """
 
 
@@ -260,6 +279,13 @@ class Database:
                 "input": "TEXT NOT NULL DEFAULT '{}'",
                 "output": "TEXT NOT NULL DEFAULT '{}'",
                 "error": "TEXT",
+            },
+        )
+        await self._ensure_columns(
+            "steps",
+            {
+                "recovery_metadata": "TEXT NOT NULL DEFAULT '{}'",
+                "task_lineage": "TEXT NOT NULL DEFAULT '[]'",
             },
         )
         await self._connection.execute(

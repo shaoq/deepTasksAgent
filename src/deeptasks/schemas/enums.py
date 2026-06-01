@@ -60,3 +60,5 @@ class EventType(StrEnum):
     CANCELLED = "cancelled"
     ARTIFACT_CREATED = "artifact_created"
     FACT_RECORDED = "fact_recorded"
+    RECOVERY_DECISION = "recovery_decision"
+    STEP_EVALUATED = "step_evaluated"

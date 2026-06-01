@@ -1,5 +1,6 @@
 """FastAPI application factory and entrypoint."""
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -14,19 +15,34 @@ from deeptasks.api.routers import providers as providers_router
 from deeptasks.api.routers import runs as runs_router
 from deeptasks.api.routers import skills as skills_router
 from deeptasks.api.routers import tools as tools_router
+from deeptasks.core.config import get_settings
+from deeptasks.observability.logging import init_logging
 from deeptasks.storage.database import Database
 from deeptasks.storage.evaluation_store import ensure_evaluation_table
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage startup/shutdown lifecycle."""
+    settings = get_settings()
+    logger.info("Application startup begin")
     db = Database()
-    await db.initialize()
-    await ensure_evaluation_table(db)
-    app.state.db = db
+    try:
+        await db.initialize()
+        await ensure_evaluation_table(db)
+        app.state.db = db
+        logger.info(
+            "Persistence initialized (database=%s)", settings.database.url
+        )
+    except Exception:
+        logger.exception("Persistence initialization failed")
+        raise
     yield
+    logger.info("Application shutdown begin")
     await db.close()
+    logger.info("Persistence closed")
 
 
 def create_app() -> FastAPI:
@@ -53,10 +69,18 @@ def main() -> None:
     """CLI entrypoint for running the service."""
     import uvicorn
 
+    settings = get_settings()
+    log_level = "DEBUG" if settings.debug else "INFO"
+    init_logging(level=log_level)  # type: ignore[arg-type]
+
     uvicorn.run(
         "deeptasks.api.app:create_app",
         factory=True,
-        host="127.0.0.1",
-        port=8000,
-        reload=True,
+        host=settings.host,
+        port=settings.port,
+        reload=settings.debug,
     )
+
+
+if __name__ == "__main__":
+    main()

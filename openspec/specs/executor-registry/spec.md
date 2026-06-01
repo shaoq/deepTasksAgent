@@ -5,18 +5,26 @@ Define how DeepTasks registers, describes, filters, and checks execution backend
 ## Requirements
 
 ### Requirement: Executor registry
-The system SHALL maintain a registry of configured executors with type, name, enabled status, capability tags, permission requirements, and validation status.
+The system SHALL maintain a registry of configured executors with type, name, enabled status, capability tags, permission requirements, validation status, and executable support status.
 
 #### Scenario: Planner lists available executors
 - **WHEN** a planner requests available executors for a task type
-- **THEN** the registry SHALL return enabled executors with matching capabilities and their permission requirements
+- **THEN** the registry SHALL return enabled executors with matching capabilities, permission requirements, validation status, and whether the executor can be invoked by the current runtime
+
+#### Scenario: Executor is configured but unsupported
+- **WHEN** an executor has configuration metadata but no executable adapter implementation
+- **THEN** the registry SHALL expose it as configured but unsupported for runtime execution
 
 ### Requirement: Tool and MCP configuration
-The system SHALL allow local configuration of tools and MCP servers with command, arguments, environment references, enabled status, capability tags, and permission requirements.
+The system SHALL allow local configuration of tools and MCP servers with command, arguments, environment references, enabled status, capability tags, permission requirements, validation status, and lazy startup semantics.
 
 #### Scenario: MCP server is configured
 - **WHEN** the user adds an MCP server configuration
 - **THEN** the system SHALL store the command and secret references without starting the server automatically
+
+#### Scenario: MCP execution is unsupported
+- **WHEN** an MCP server is configured but protocol invocation is not implemented
+- **THEN** the system SHALL report unsupported execution before attempting the task
 
 ### Requirement: Policy-aware executor lookup
 The system SHALL evaluate execution policy requirements before an executor is used for a task.

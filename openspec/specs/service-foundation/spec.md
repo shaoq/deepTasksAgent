@@ -19,7 +19,11 @@ The system SHALL load application configuration from local config files and envi
 - **THEN** the system SHALL resolve the secret at runtime without persisting the plaintext value
 
 ### Requirement: Core persistence
-The system SHALL persist plans, task nodes, runs, run steps, events, facts, artifacts, model configuration records, tool configuration records, MCP server records, and skill records in local SQLite storage.
+The system SHALL persist plans, task nodes, task dependency edges, runs, run steps, events, facts, artifacts, model configuration records, tool configuration records, MCP server records, and skill records in local SQLite storage.
+
+#### Scenario: Plan contract is recorded
+- **WHEN** a generated plan is persisted
+- **THEN** the stored records SHALL retain plan metadata, task node fields, and dependency edges needed by later execution and evaluation
 
 #### Scenario: Run event is recorded
 - **WHEN** a task run emits a progress, approval, completion, failure, or cancellation event

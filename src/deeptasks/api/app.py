@@ -65,21 +65,37 @@ def create_app() -> FastAPI:
     return app
 
 
-def main() -> None:
-    """CLI entrypoint for running the service."""
+def serve(host: str | None = None, port: int | None = None) -> None:
+    """Start the FastAPI service.
+
+    This is the reusable serve entry used by both the legacy bare ``deeptasks``
+    command and the new ``deeptasks serve`` sub-command.
+    """
     import uvicorn
 
     settings = get_settings()
     log_level = "DEBUG" if settings.debug else "INFO"
     init_logging(level=log_level)  # type: ignore[arg-type]
 
+    effective_host = host or settings.host
+    effective_port = port if port is not None else settings.port
+
+    print(f"Starting DeepTasks service at http://{effective_host}:{effective_port}")
+    if settings.debug:
+        print("  Debug mode: ON (auto-reload enabled)")
+
     uvicorn.run(
         "deeptasks.api.app:create_app",
         factory=True,
-        host=settings.host,
-        port=settings.port,
+        host=effective_host,
+        port=effective_port,
         reload=settings.debug,
     )
+
+
+def main() -> None:
+    """CLI entrypoint for running the service (legacy bare invocation)."""
+    serve()
 
 
 if __name__ == "__main__":

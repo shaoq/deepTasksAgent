@@ -29,7 +29,7 @@ dev = [
 ]
 
 [project.scripts]
-deeptasks = "deeptasks.api.app:main"
+deeptasks = "deeptasks.cli.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/deeptasks"]

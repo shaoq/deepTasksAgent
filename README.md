@@ -16,16 +16,64 @@ pip install -e .
 ./scripts/start.sh
 ```
 
-### Using the Python entrypoint directly
+### Using the CLI
 
 ```bash
+# Start the FastAPI service
+deeptasks serve
+
+# Or with custom host/port
+deeptasks serve --host 0.0.0.0 --port 9000
+
+# Legacy: bare deeptasks still starts the service
 deeptasks
 ```
 
-Or with the module form (used by `scripts/start.sh`):
+## Task Flow CLI
+
+The `deeptasks` command provides workflow-oriented task operations:
 
 ```bash
-python -m deeptasks.api.app
+# Create a plan from a goal
+deeptasks plan "Build a REST API with user authentication"
+
+# Plan and execute (requires --execute flag)
+deeptasks do "Refactor the database layer" --execute
+
+# Dry run (show plan without executing)
+deeptasks do "Migrate to PostgreSQL" --dry-run
+
+# Continue an existing run
+deeptasks continue <run-id>
+deeptasks continue --latest
+
+# View status (plans, runs, pending actions)
+deeptasks status
+deeptasks status <plan-or-run-id>
+deeptasks status --plans
+deeptasks status --runs
+deeptasks status --actions
+
+# Approve or deny pending work
+deeptasks approve <id>
+deeptasks deny <id> --reason "Needs revision"
+
+# Retry a failed run
+deeptasks retry <run-id>
+
+# Cancel a run
+deeptasks cancel <run-id>
+
+# Check runtime configuration
+deeptasks config check
+deeptasks config providers
+```
+
+All commands support `--json` for machine-readable output:
+
+```bash
+deeptasks status --json
+deeptasks plan "Build a CLI tool" --json
 ```
 
 ## Environment Variables

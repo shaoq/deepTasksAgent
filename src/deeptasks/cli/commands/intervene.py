@@ -16,11 +16,12 @@ async def handle_approve(ctx: CommandContext, args: argparse.Namespace) -> int:
 
     if not result.get("ok"):
         emit_error(result.get("error", "Approval failed."))
+        return 1
 
     if ctx.output_mode == OutputMode.JSON:
         emit(ctx, result)
     else:
-        print(f"Approved {result['type']} {result['id']}")
+        print(f"Approved {result.get('type', 'item')} {result.get('id', 'N/A')}")
         print(f"  Status: {result.get('status', 'N/A')}")
         if result.get("next_action"):
             print(f"  Next: {result['next_action']}")
@@ -35,11 +36,12 @@ async def handle_deny(ctx: CommandContext, args: argparse.Namespace) -> int:
 
     if not result.get("ok"):
         emit_error(result.get("error", "Denial failed."))
+        return 1
 
     if ctx.output_mode == OutputMode.JSON:
         emit(ctx, result)
     else:
-        print(f"Denied {result['type']} {result['id']}")
+        print(f"Denied {result.get('type', 'item')} {result.get('id', 'N/A')}")
         print(f"  Status: {result.get('status', 'N/A')}")
 
     return 0
@@ -52,11 +54,12 @@ async def handle_retry(ctx: CommandContext, args: argparse.Namespace) -> int:
 
     if not result.get("ok"):
         emit_error(result.get("error", "Retry failed."))
+        return 1
 
     if ctx.output_mode == OutputMode.JSON:
         emit(ctx, result)
     else:
-        print(f"Retrying run {result['run_id']}")
+        print(f"Retrying run {result.get('run_id', 'N/A')}")
         print(f"  Status: {result.get('status', 'N/A')}")
         if result.get("next_action"):
             print(f"  Next: {result['next_action']}")
@@ -71,11 +74,12 @@ async def handle_cancel(ctx: CommandContext, args: argparse.Namespace) -> int:
 
     if not result.get("ok"):
         emit_error(result.get("error", "Cancel failed."))
+        return 1
 
     if ctx.output_mode == OutputMode.JSON:
         emit(ctx, result)
     else:
-        print(f"Cancelled run {result['run_id']}")
+        print(f"Cancelled run {result.get('run_id', 'N/A')}")
         print(f"  Status: {result.get('status', 'N/A')}")
 
     return 0

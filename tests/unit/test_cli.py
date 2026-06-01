@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -50,6 +51,11 @@ class TestBuildParser:
         parser = build_parser()
         args = parser.parse_args(["do", "test goal", "--dry-run"])
         assert args.dry_run is True
+
+    def test_parse_do_execute_and_dry_run_mutually_exclusive(self) -> None:
+        parser = build_parser()
+        with pytest.raises(SystemExit):
+            parser.parse_args(["do", "goal", "--execute", "--dry-run"])
 
     def test_parse_continue_with_id(self) -> None:
         parser = build_parser()
@@ -165,6 +171,16 @@ class TestCommandContext:
         ctx_with_db = ctx.with_db(db)
         assert ctx_with_db.db is db
 
+    def test_db_or_none_returns_none_without_init(self) -> None:
+        ctx = make_context()
+        assert ctx.db_or_none is None
+
+    def test_db_or_none_returns_db_when_set(self) -> None:
+        ctx = make_context()
+        db = MagicMock()
+        ctx_with_db = ctx.with_db(db)
+        assert ctx_with_db.db_or_none is db
+
 
 class TestOutputMode:
     """Tests for OutputMode enum."""
@@ -225,10 +241,10 @@ class TestEmit:
         output = capsys.readouterr().out.strip()
         assert "No items found" in output
 
-    def test_emit_error_exits(self) -> None:
-        with pytest.raises(SystemExit) as exc_info:
-            emit_error("something went wrong")
-        assert exc_info.value.code == 1
+    def test_emit_error_prints_to_stderr(self, capsys: pytest.CaptureFixture[str]) -> None:
+        emit_error("something went wrong")
+        err = capsys.readouterr().err
+        assert "something went wrong" in err
 
 
 # ---------- Command handler integration tests ----------
@@ -240,120 +256,111 @@ class TestStatusHandler:
     @pytest.mark.asyncio
     async def test_status_shows_plans_and_runs(self, capsys: pytest.CaptureFixture[str]) -> None:
         from deeptasks.cli.commands.status import handle_status
+        from deeptasks.core.task_flow_service import PlanSummary
 
         ctx = make_context(output_mode=OutputMode.JSON)
-        mock_db = MagicMock()
 
-        # Mock plan rows
-        plan_row = MagicMock()
-        plan_row.__iter__ = lambda self: iter([
-            ("id", "plan-1"), ("title", "Test"), ("status", "draft"),
-            ("risk", "{}"), ("task_count", 0), ("approved", 0),
-            ("created_at", "2026-01-01"),
-        ])
-        plan_row.keys = lambda: ["id", "title", "status", "risk", "task_count", "approved", "created_at"]
-        plan_row.__getitem__ = lambda self, key: dict(
-            id="plan-1", title="Test", status="draft", risk="{}",
-            task_count=0, approved=0, created_at="2026-01-01",
-        )[key]
-        plan_row.get = lambda key, default=None: dict(
-            id="plan-1", title="Test", status="draft", risk="{}",
-            task_count=0, approved=0, created_at="2026-01-01",
-        ).get(key, default)
+        with patch("deeptasks.cli.commands.status.TaskFlowService") as mock_svc_cls:
+            mock_svc = AsyncMock()
+            mock_svc.get_recent_plans.return_value = [
+                PlanSummary(
+                    id="plan-1", title="Test", status="draft",
+                    risk={}, task_count=0, approved=False,
+                    created_at="2026-01-01",
+                )
+            ]
+            mock_svc.get_recent_runs.return_value = []
+            mock_svc.get_pending_actions.return_value = []
+            mock_svc_cls.return_value = mock_svc
 
-        plan_cursor = AsyncMock()
-        plan_cursor.fetchall.return_value = [plan_row]
+            mock_db = MagicMock()
+            ctx = ctx.with_db(mock_db)
 
-        # Mock run rows
-        run_cursor = AsyncMock()
-        run_cursor.fetchall.return_value = []
+            args = argparse.Namespace(id=None, plans=False, runs=False, actions=False, latest=False)
+            result = await handle_status(ctx, args)
+            assert result == 0
 
-        # Mock action rows
-        action_cursor = AsyncMock()
-        action_cursor.fetchall.return_value = []
-
-        # Mock detail lookups
-        detail_cursor = AsyncMock()
-        detail_cursor.fetchone.return_value = None
-
-        call_count = 0
-        async def mock_execute(sql: str, params=()) -> AsyncMock:
-            nonlocal call_count
-            call_count += 1
-            if "FROM plans" in sql and "approved" not in sql.lower():
-                return plan_cursor
-            if "FROM runs" in sql and "status" not in sql.lower():
-                return run_cursor
-            return action_cursor
-
-        mock_db.conn.execute = mock_execute
-        ctx = ctx.with_db(mock_db)
-
-        args = argparse.Namespace(id=None, plans=False, runs=False, actions=False, latest=False)
-        result = await handle_status(ctx, args)
-        assert result == 0
-
-        output = capsys.readouterr().out.strip()
-        parsed = json.loads(output)
-        assert "plans" in parsed
-        assert len(parsed["plans"]) == 1
+            output = capsys.readouterr().out.strip()
+            parsed = json.loads(output)
+            assert "plans" in parsed
+            assert len(parsed["plans"]) == 1
 
 
 class TestContinueHandler:
     """Tests for the continue command handler."""
 
     @pytest.mark.asyncio
-    async def test_continue_no_run_found(self) -> None:
+    async def test_continue_no_run_found(self, capsys: pytest.CaptureFixture[str]) -> None:
         from deeptasks.cli.commands.continue_cmd import handle_continue
 
         ctx = make_context()
-        mock_db = MagicMock()
 
-        cursor = AsyncMock()
-        cursor.fetchall.return_value = []
-        cursor.fetchone.return_value = None
-        mock_db.conn.execute = AsyncMock(return_value=cursor)
+        with patch("deeptasks.cli.commands.continue_cmd.TaskFlowService") as mock_svc_cls:
+            mock_svc = AsyncMock()
+            mock_svc.continue_run.return_value = {
+                "ok": False,
+                "error": "No continuable run found.",
+            }
+            mock_svc_cls.return_value = mock_svc
 
-        ctx = ctx.with_db(mock_db)
-        args = argparse.Namespace(run_id=None, latest=True)
+            mock_db = MagicMock()
+            ctx = ctx.with_db(mock_db)
+            args = argparse.Namespace(run_id=None, latest=True)
 
-        with pytest.raises(SystemExit):
-            await handle_continue(ctx, args)
+            result = await handle_continue(ctx, args)
+            assert result == 1
+            err = capsys.readouterr().err
+            assert "No continuable run found" in err
 
 
 class TestInterveneHandler:
     """Tests for approve/deny/retry/cancel command handlers."""
 
     @pytest.mark.asyncio
-    async def test_approve_not_found(self) -> None:
+    async def test_approve_not_found(self, capsys: pytest.CaptureFixture[str]) -> None:
         from deeptasks.cli.commands.intervene import handle_approve
 
         ctx = make_context()
-        mock_db = MagicMock()
 
-        cursor = AsyncMock()
-        cursor.fetchone.return_value = None
-        mock_db.conn.execute = AsyncMock(return_value=cursor)
+        with patch("deeptasks.cli.commands.intervene.TaskFlowService") as mock_svc_cls:
+            mock_svc = AsyncMock()
+            mock_svc.approve.return_value = {
+                "ok": False,
+                "error": "Target 'nonexistent' not found as plan or run.",
+            }
+            mock_svc_cls.return_value = mock_svc
 
-        ctx = ctx.with_db(mock_db)
-        args = argparse.Namespace(id="nonexistent")
+            mock_db = MagicMock()
+            ctx = ctx.with_db(mock_db)
+            args = argparse.Namespace(id="nonexistent")
 
-        with pytest.raises(SystemExit):
-            await handle_approve(ctx, args)
+            result = await handle_approve(ctx, args)
+            assert result == 1
+            err = capsys.readouterr().err
+            assert "not found" in err
 
     @pytest.mark.asyncio
-    async def test_retry_not_found(self) -> None:
+    async def test_retry_not_found(self, capsys: pytest.CaptureFixture[str]) -> None:
         from deeptasks.cli.commands.intervene import handle_retry
 
         ctx = make_context()
-        mock_db = MagicMock()
-        mock_db.conn.execute = AsyncMock(return_value=AsyncMock(fetchone=AsyncMock(return_value=None)))
 
-        ctx = ctx.with_db(mock_db)
-        args = argparse.Namespace(run_id="nonexistent")
+        with patch("deeptasks.cli.commands.intervene.TaskFlowService") as mock_svc_cls:
+            mock_svc = AsyncMock()
+            mock_svc.retry.return_value = {
+                "ok": False,
+                "error": "Run 'nonexistent' not found.",
+            }
+            mock_svc_cls.return_value = mock_svc
 
-        with pytest.raises(SystemExit):
-            await handle_retry(ctx, args)
+            mock_db = MagicMock()
+            ctx = ctx.with_db(mock_db)
+            args = argparse.Namespace(run_id="nonexistent")
+
+            result = await handle_retry(ctx, args)
+            assert result == 1
+            err = capsys.readouterr().err
+            assert "not found" in err
 
 
 # ---------- Exit code tests ----------
@@ -388,6 +395,26 @@ class TestExitCodes:
             assert result == 0
 
     @pytest.mark.asyncio
+    async def test_plan_failure_returns_one(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from deeptasks.cli.commands.plan import handle_plan
+
+        ctx = make_context()
+        mock_db = MagicMock()
+
+        with patch("deeptasks.cli.commands.plan.TaskFlowService") as mock_svc_cls:
+            mock_svc = AsyncMock()
+            mock_svc.plan_task.return_value = {
+                "ok": False,
+                "error": "Model error",
+            }
+            mock_svc_cls.return_value = mock_svc
+
+            ctx = ctx.with_db(mock_db)
+            args = argparse.Namespace(goal="test goal")
+            result = await handle_plan(ctx, args)
+            assert result == 1
+
+    @pytest.mark.asyncio
     async def test_do_success_returns_zero(self) -> None:
         from deeptasks.cli.commands.do_task import handle_do
 
@@ -410,3 +437,107 @@ class TestExitCodes:
             args = argparse.Namespace(goal="test goal", execute=False, dry_run=False)
             result = await handle_do(ctx, args)
             assert result == 0
+
+    @pytest.mark.asyncio
+    async def test_do_failure_returns_one(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from deeptasks.cli.commands.do_task import handle_do
+
+        ctx = make_context()
+        mock_db = MagicMock()
+
+        with patch("deeptasks.cli.commands.do_task.TaskFlowService") as mock_svc_cls:
+            mock_svc = AsyncMock()
+            mock_svc.do_task.return_value = {
+                "ok": False,
+                "error": "Task execution failed.",
+            }
+            mock_svc_cls.return_value = mock_svc
+
+            ctx = ctx.with_db(mock_db)
+            args = argparse.Namespace(goal="test goal", execute=False, dry_run=False)
+            result = await handle_do(ctx, args)
+            assert result == 1
+
+
+# ---------- Config command tests ----------
+
+
+class TestConfigHandler:
+    """Tests for the config command handler."""
+
+    @pytest.mark.asyncio
+    async def test_config_no_subcommand_returns_one(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from deeptasks.cli.commands.config import handle_config
+
+        ctx = make_context()
+        mock_db = MagicMock()
+        ctx = ctx.with_db(mock_db)
+        args = argparse.Namespace(config_command=None)
+
+        result = await handle_config(ctx, args)
+        assert result == 1
+
+    @pytest.mark.asyncio
+    async def test_config_check_success(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from deeptasks.cli.commands.config import handle_config
+
+        ctx = make_context(output_mode=OutputMode.JSON)
+        mock_db = MagicMock()
+
+        # Mock database check
+        mock_cursor = AsyncMock()
+        mock_cursor.fetchone.return_value = (1,)
+        mock_db.conn.execute = AsyncMock(return_value=mock_cursor)
+
+        with patch("deeptasks.cli.commands.config.ProviderService") as mock_provider_svc_cls, \
+             patch("deeptasks.cli.commands.config.ToolService") as mock_tool_svc_cls, \
+             patch("deeptasks.cli.commands.config.McpServerService") as mock_mcp_svc_cls, \
+             patch("deeptasks.cli.commands.config.SkillService") as mock_skill_svc_cls:
+            mock_provider_svc = AsyncMock()
+            mock_provider_svc.list_all.return_value = []
+            mock_provider_svc.get_default_for_role.return_value = None
+            mock_provider_svc_cls.return_value = mock_provider_svc
+
+            mock_tool_svc = AsyncMock()
+            mock_tool_svc.list_all.return_value = []
+            mock_tool_svc_cls.return_value = mock_tool_svc
+
+            mock_mcp_svc = AsyncMock()
+            mock_mcp_svc.list_all.return_value = []
+            mock_mcp_svc_cls.return_value = mock_mcp_svc
+
+            mock_skill_svc = AsyncMock()
+            mock_skill_svc.list_skills.return_value = []
+            mock_skill_svc_cls.return_value = mock_skill_svc
+
+            ctx = ctx.with_db(mock_db)
+            args = argparse.Namespace(config_command="check")
+
+            result = await handle_config(ctx, args)
+            assert result == 0
+
+            output = capsys.readouterr().out.strip()
+            parsed = json.loads(output)
+            assert "database" in parsed
+
+    @pytest.mark.asyncio
+    async def test_config_providers_empty(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from deeptasks.cli.commands.config import handle_config
+
+        ctx = make_context(output_mode=OutputMode.JSON)
+
+        with patch("deeptasks.cli.commands.config.ProviderService") as mock_svc_cls:
+            mock_svc = AsyncMock()
+            mock_svc.list_all.return_value = []
+            mock_svc_cls.return_value = mock_svc
+
+            mock_db = MagicMock()
+            ctx = ctx.with_db(mock_db)
+            args = argparse.Namespace(config_command="providers")
+
+            result = await handle_config(ctx, args)
+            assert result == 0
+
+            output = capsys.readouterr().out.strip()
+            parsed = json.loads(output)
+            assert parsed == []

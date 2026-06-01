@@ -16,6 +16,7 @@ async def handle_plan(ctx: CommandContext, args: argparse.Namespace) -> int:
 
     if not result.get("ok"):
         emit_error(result.get("error", "Planning failed."))
+        return 1
 
     if ctx.output_mode == OutputMode.JSON:
         emit(ctx, result)
@@ -27,7 +28,7 @@ async def handle_plan(ctx: CommandContext, args: argparse.Namespace) -> int:
 
 def _print_plan_human(result: dict) -> None:
     """Print a human-readable plan summary."""
-    print(f"Plan created: {result['plan_id']}")
+    print(f"Plan created: {result.get('plan_id', 'N/A')}")
     print(f"  Title: {result.get('title', 'N/A')}")
     print(f"  Status: {result.get('status', 'N/A')}")
     print(f"  Tasks: {result.get('task_count', 0)}")

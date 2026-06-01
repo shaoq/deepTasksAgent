@@ -21,6 +21,7 @@ class CommandContext:
     """Shared context passed to all CLI command handlers.
 
     Owns the Database lifecycle and provides access to settings and output mode.
+    Use ``init_db()`` + ``with_db()`` to inject a database from outside.
     """
 
     settings: ServiceSettings
@@ -29,16 +30,15 @@ class CommandContext:
 
     @property
     def db(self) -> Database:
-        """Return the database instance (must call ensure_db first)."""
+        """Return the database instance (must call init_db first)."""
         if self._db is None:
-            msg = "Database not initialized. Call ensure_db() first."
+            msg = "Database not initialized. Call init_db() first."
             raise RuntimeError(msg)
         return self._db
 
-    async def ensure_db(self) -> Database:
-        """Initialize the database if not already done."""
-        if self._db is None:
-            raise RuntimeError("Database not injectable on frozen dataclass.")
+    @property
+    def db_or_none(self) -> Database | None:
+        """Return the database instance or None if not initialized."""
         return self._db
 
     def with_db(self, db: Database) -> CommandContext:
@@ -62,14 +62,25 @@ def make_context(
     )
 
 
+def _resolve_db_path(settings: ServiceSettings) -> str:
+    """Extract a file path from the configured database URL."""
+    url = settings.database.url
+    for prefix in ("sqlite+aiosqlite:///", "sqlite:///"):
+        if url.startswith(prefix):
+            return url[len(prefix):]
+    return url
+
+
 async def init_db(ctx: CommandContext) -> CommandContext:
     """Initialize a Database and return a new context with it injected."""
-    db = Database()
+    db_path = _resolve_db_path(ctx.settings)
+    db = Database(db_path=db_path)
     await db.initialize()
     return ctx.with_db(db)
 
 
 async def close_db(ctx: CommandContext) -> None:
     """Close the database if present."""
-    if ctx._db is not None:
-        await ctx._db.close()
+    db = ctx.db_or_none
+    if db is not None:
+        await db.close()

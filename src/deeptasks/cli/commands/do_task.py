@@ -20,6 +20,7 @@ async def handle_do(ctx: CommandContext, args: argparse.Namespace) -> int:
 
     if not result.get("ok"):
         emit_error(result.get("error", "Task execution failed."))
+        return 1
 
     if ctx.output_mode == OutputMode.JSON:
         emit(ctx, result)

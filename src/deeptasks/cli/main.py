@@ -43,8 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
     # do
     do_p = sub.add_parser("do", help="Plan and optionally execute a goal")
     do_p.add_argument("goal", help="Natural-language goal to execute")
-    do_p.add_argument("--execute", action="store_true", default=False, help="Execute after planning")
-    do_p.add_argument("--dry-run", action="store_true", default=False, help="Show plan without executing")
+    execute_group = do_p.add_mutually_exclusive_group()
+    execute_group.add_argument("--execute", action="store_true", default=False, help="Execute after planning")
+    execute_group.add_argument("--dry-run", action="store_true", default=False, help="Show plan without executing")
 
     # continue
     cont_p = sub.add_parser("continue", help="Continue an existing run")
@@ -93,11 +94,11 @@ async def _dispatch(args: argparse.Namespace) -> int:
     log_level = "DEBUG" if args.debug else "INFO"
     init_logging(level=log_level)  # type: ignore[arg-type]
 
-    # Bare invocation or explicit "serve" -> start the FastAPI service
+    # Bare invocation or explicit "serve" -> start the FastAPI service (sync)
     if args.command is None or args.command == "serve":
         from deeptasks.cli.commands.serve import handle_serve
 
-        return await handle_serve(ctx, args)
+        return handle_serve(ctx, args)
 
     # All other commands need a database
     ctx = await init_db(ctx)
@@ -148,5 +149,11 @@ def main() -> None:
     """Synchronous entry point for the CLI."""
     parser = build_parser()
     args = parser.parse_args()
-    exit_code = asyncio.run(_dispatch(args))
+    try:
+        exit_code = asyncio.run(_dispatch(args))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
     sys.exit(exit_code)

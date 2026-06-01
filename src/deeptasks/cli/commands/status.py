@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 
 from deeptasks.cli.context import CommandContext, OutputMode
-from deeptasks.cli.output import emit, emit_error
+from deeptasks.cli.output import emit, emit_error, emit_table
 from deeptasks.core.task_flow_service import PendingAction, PlanSummary, RunSummary, TaskFlowService
 
 
@@ -39,7 +39,11 @@ async def handle_status(ctx: CommandContext, args: argparse.Namespace) -> int:
     if ctx.output_mode == OutputMode.JSON:
         emit(ctx, data)
     else:
-        _print_status_human(data, show_plans, show_runs, show_actions)
+        has_data = any(data.get(k) for k in ("plans", "runs", "pending_actions"))
+        if not has_data:
+            print("No plans, runs, or pending actions found.")
+        else:
+            _print_status_human(ctx, data, show_plans, show_runs, show_actions)
 
     return 0
 
@@ -62,7 +66,7 @@ async def _show_detail(ctx: CommandContext, svc: TaskFlowService, target_id: str
             _print_run_detail(run_detail)
         return 0
 
-    emit_error(f"ID '{target_id}' not found as plan or run.")
+    print(f"Error: ID '{target_id}' not found as plan or run.", file=__import__("sys").stderr)
     return 1
 
 
@@ -99,6 +103,7 @@ def _action_to_dict(a: PendingAction) -> dict:
 
 
 def _print_status_human(
+    ctx: CommandContext,
     data: dict,
     show_plans: bool,
     show_runs: bool,
@@ -109,26 +114,26 @@ def _print_status_human(
         print("Recent Plans:")
         headers = ["ID", "Title", "Status", "Tasks", "Approved"]
         rows = [
-            [p["id"][:8], p["title"][:40], p["status"], str(p["tasks"]), str(p["approved"])]
+            [(p["id"] or "")[:8], (p["title"] or "")[:40], p["status"] or "", str(p["tasks"]), str(p["approved"])]
             for p in data["plans"]
         ]
-        _print_simple_table(headers, rows)
+        emit_table(ctx, headers, rows)
         print()
 
     if show_runs and data.get("runs"):
         print("Recent Runs:")
         headers = ["ID", "Plan", "Status", "Created"]
         rows = [
-            [r["id"][:8], r["plan_id"][:8], r["status"], r["created_at"][:19]]
+            [(r["id"] or "")[:8], (r["plan_id"] or "")[:8], r["status"] or "", (r["created_at"] or "")[:19]]
             for r in data["runs"]
         ]
-        _print_simple_table(headers, rows)
+        emit_table(ctx, headers, rows)
         print()
 
     if show_actions and data.get("pending_actions"):
         print("Pending Actions:")
         for a in data["pending_actions"]:
-            print(f"  [{a['type']}] {a['target_id'][:8]}  {a['reason']}")
+            print(f"  [{a['type']}] {(a['target_id'] or '')[:8]}  {a['reason'] or ''}")
             print(f"    -> {a['recommended_command']}")
         print()
 
@@ -162,35 +167,20 @@ def _print_run_detail(run: dict) -> None:
     if steps:
         print(f"\n  Steps ({len(steps)}):")
         for step in steps:
-            desc = step.get("description", step.get("task_description", step["id"]))
+            desc = step.get("description") or step.get("task_description") or step.get("id", "unknown")
             status = step.get("status", "")
             print(f"    [{status}] {desc}")
 
     progress = run.get("progress", {})
     if progress:
-        pct = progress.get("progress_ratio", 0)
-        print(f"\n  Progress: {pct:.0%}")
+        pct = progress.get("progress_ratio") or 0
+        try:
+            print(f"\n  Progress: {pct:.0%}")
+        except (TypeError, ValueError):
+            print(f"\n  Progress: {pct}")
 
     events = run.get("events", [])
     if events:
         print(f"\n  Recent Events ({min(len(events), 5)}):")
         for event in events[:5]:
             print(f"    {event.get('event_type', '')}: {event.get('timestamp', '')}")
-
-
-def _print_simple_table(headers: list[str], rows: list[list[str]]) -> None:
-    """Print a simple aligned table."""
-    if not rows:
-        print("  No items found.")
-        return
-    widths = [len(h) for h in headers]
-    for row in rows:
-        for i, cell in enumerate(row):
-            if i < len(widths):
-                widths[i] = max(widths[i], len(cell))
-    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
-    print(f"  {fmt.format(*headers)}")
-    print(f"  {fmt.format(*['-' * w for w in widths])}")
-    for row in rows:
-        padded = row + [""] * (len(headers) - len(row))
-        print(f"  {fmt.format(*padded[: len(headers)])}")

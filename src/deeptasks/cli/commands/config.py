@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from deeptasks.cli.context import CommandContext, OutputMode
-from deeptasks.cli.output import emit, emit_error
+from deeptasks.cli.output import emit
 from deeptasks.core.mcp_service import McpServerService
 from deeptasks.core.provider_service import ProviderService
 from deeptasks.core.skill_service import SkillService
@@ -23,7 +24,7 @@ async def handle_config(ctx: CommandContext, args: argparse.Namespace) -> int:
         return await _list_providers(ctx)
 
     # No sub-command: show help
-    emit_error("Usage: deeptasks config <check|providers>")
+    print("Usage: deeptasks config <check|providers>", file=sys.stderr)
     return 1
 
 
@@ -125,7 +126,7 @@ async def _list_providers(ctx: CommandContext) -> int:
             "id": p.id,
             "name": p.name,
             "type": p.provider_type.value if hasattr(p.provider_type, "value") else str(p.provider_type),
-            "api_key_set": getattr(p, "api_key_set", bool(getattr(p, "api_key_ref", None))),
+            "api_key_set": bool(getattr(p, "api_key_env", None)),
         }
         for p in providers
     ]

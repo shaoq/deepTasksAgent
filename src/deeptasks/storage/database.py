@@ -247,6 +247,7 @@ class Database:
                 "risk": "TEXT NOT NULL DEFAULT '{}'",
                 "approval_notes": "TEXT NOT NULL DEFAULT ''",
                 "approved_at": "TEXT",
+                "approved": "INTEGER NOT NULL DEFAULT 0",
             },
         )
         await self._ensure_columns(

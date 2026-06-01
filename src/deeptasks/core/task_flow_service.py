@@ -326,7 +326,9 @@ class TaskFlowService:
     async def get_recent_plans(self, limit: int = 10) -> list[PlanSummary]:
         """Return recent plans ordered by creation time."""
         cursor = await self._db.conn.execute(
-            "SELECT * FROM plans ORDER BY created_at DESC LIMIT ?",
+            """SELECT p.*,
+                    (SELECT COUNT(*) FROM tasks WHERE plan_id = p.id) AS task_count
+               FROM plans p ORDER BY p.created_at DESC LIMIT ?""",
             (limit,),
         )
         rows = await cursor.fetchall()

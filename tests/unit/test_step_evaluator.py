@@ -100,14 +100,14 @@ class TestWorkflowStatusClassification:
 
     @pytest.mark.unit
     async def test_input_data_error_on_missing_input(self) -> None:
-        """Errors mentioning 'missing' should classify as INPUT_DATA_ERROR."""
+        """Errors mentioning 'missing input' should classify as INPUT_DATA_ERROR."""
         svc = _make_service()
         result = svc._deterministic_evaluate(
             step_id="s1",
             run_id="r1",
             task_description="Transform data",
             executor_success=False,
-            executor_error="Missing required input parameter",
+            executor_error="Missing input required parameter",
             step_output=None,
             acceptance_criteria=None,
         )
@@ -117,14 +117,14 @@ class TestWorkflowStatusClassification:
 
     @pytest.mark.unit
     async def test_input_data_error_on_invalid_data(self) -> None:
-        """Errors mentioning 'invalid' should classify as INPUT_DATA_ERROR."""
+        """Errors mentioning 'invalid input' should classify as INPUT_DATA_ERROR."""
         svc = _make_service()
         result = svc._deterministic_evaluate(
             step_id="s1",
             run_id="r1",
             task_description="Validate input",
             executor_success=False,
-            executor_error="Invalid data format in upstream output",
+            executor_error="Invalid input data format in upstream output",
             step_output=None,
             acceptance_criteria=None,
         )
@@ -133,14 +133,14 @@ class TestWorkflowStatusClassification:
 
     @pytest.mark.unit
     async def test_input_data_error_on_data_error(self) -> None:
-        """Errors mentioning 'data' should classify as INPUT_DATA_ERROR."""
+        """Errors mentioning 'input data' should classify as INPUT_DATA_ERROR."""
         svc = _make_service()
         result = svc._deterministic_evaluate(
             step_id="s1",
             run_id="r1",
             task_description="Process",
             executor_success=False,
-            executor_error="Data schema mismatch",
+            executor_error="Input data schema mismatch",
             step_output=None,
             acceptance_criteria=None,
         )
@@ -149,14 +149,14 @@ class TestWorkflowStatusClassification:
 
     @pytest.mark.unit
     async def test_input_data_error_on_input_error(self) -> None:
-        """Errors mentioning 'input' should classify as INPUT_DATA_ERROR."""
+        """Errors mentioning 'no input' should classify as INPUT_DATA_ERROR."""
         svc = _make_service()
         result = svc._deterministic_evaluate(
             step_id="s1",
             run_id="r1",
             task_description="Process",
             executor_success=False,
-            executor_error="Input file is empty",
+            executor_error="No input file provided",
             step_output=None,
             acceptance_criteria=None,
         )
@@ -280,7 +280,7 @@ class TestLessonGeneration:
             run_id="r1",
             task_description="Task",
             executor_success=False,
-            executor_error="Missing required input field",
+            executor_error="Missing input required field",
             step_output=None,
             acceptance_criteria=None,
         )
@@ -466,8 +466,8 @@ class TestModelResponseParsing:
     """Tests for _parse_model_response edge cases."""
 
     @pytest.mark.unit
-    async def test_invalid_json_falls_back_to_success(self) -> None:
-        """Malformed JSON should produce a low-confidence SUCCESS."""
+    async def test_invalid_json_falls_back_to_execution_error(self) -> None:
+        """Malformed JSON should produce a low-confidence EXECUTION_ERROR with RETRY."""
         svc = _make_service()
         result = svc._parse_model_response(
             raw="not valid json at all",
@@ -475,7 +475,8 @@ class TestModelResponseParsing:
             run_id="r1",
         )
 
-        assert result.workflow_status == WorkflowStatus.SUCCESS
+        assert result.workflow_status == WorkflowStatus.EXECUTION_ERROR
+        assert result.recommended_action == RoutingAction.RETRY
         assert result.confidence == 0.3
         assert "Failed to parse" in result.evaluation_text
 

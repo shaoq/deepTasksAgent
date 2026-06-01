@@ -30,18 +30,22 @@ def map_policy_to_agent_config(
             "write_allowed": policy.filesystem.write_allowed,
             "blocked_paths": list(policy.filesystem.blocked_paths),
             "write_requires_approval": (
-                policy.filesystem.write_approval == ApprovalLevel.ALWAYS
+                policy.filesystem.write_approval
+                in (ApprovalLevel.ALWAYS, ApprovalLevel.RISKY)
             ),
         },
         "shell": {
             "allowed": policy.shell.allowed,
             "blocked_commands": list(policy.shell.blocked_commands),
-            "requires_approval": policy.shell.approval == ApprovalLevel.ALWAYS,
+            "requires_approval": (
+                policy.shell.approval in (ApprovalLevel.ALWAYS, ApprovalLevel.RISKY)
+            ),
         },
         "network": {
             "allowed": policy.network.allowed,
             "external_write_requires_approval": (
-                policy.network.external_write_approval == ApprovalLevel.ALWAYS
+                policy.network.external_write_approval
+                in (ApprovalLevel.ALWAYS, ApprovalLevel.RISKY)
             ),
         },
         "hitl": {
@@ -73,10 +77,13 @@ def _should_enable_hitl(policy: ExecutionPolicy) -> bool:
 def _approval_gated_operations(policy: ExecutionPolicy) -> list[str]:
     """Return a list of operation types that require approval."""
     operations: list[str] = []
-    if policy.shell.approval == ApprovalLevel.ALWAYS:
+    if policy.shell.approval in (ApprovalLevel.ALWAYS, ApprovalLevel.RISKY):
         operations.append("shell")
-    if policy.filesystem.write_approval == ApprovalLevel.ALWAYS:
+    if policy.filesystem.write_approval in (ApprovalLevel.ALWAYS, ApprovalLevel.RISKY):
         operations.append("fs_write")
-    if policy.network.external_write_approval == ApprovalLevel.ALWAYS:
+    if policy.network.external_write_approval in (
+        ApprovalLevel.ALWAYS,
+        ApprovalLevel.RISKY,
+    ):
         operations.append("external_write")
     return operations

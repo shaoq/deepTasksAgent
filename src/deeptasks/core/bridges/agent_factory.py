@@ -66,11 +66,16 @@ def build_execution_context(
     return context
 
 
-def format_context_as_prompt(context: dict[str, Any]) -> str:
+def format_context_as_prompt(
+    context: dict[str, Any],
+    *,
+    max_chars: int = 50_000,
+) -> str:
     """Format an execution context into a structured prompt string.
 
     Args:
         context: The execution context dict.
+        max_chars: Maximum character length for the output prompt.
 
     Returns:
         A formatted string suitable for inclusion in a model prompt.
@@ -105,9 +110,10 @@ def format_context_as_prompt(context: dict[str, Any]) -> str:
 
     lessons = context.get("prior_lessons", [])
     if lessons:
-        parts.append(f"## Prior Lessons (from failed attempts)\n" + "\n".join(
-            f"- {lesson}" for lesson in lessons
-        ))
+        parts.append(
+            "## Prior Lessons (from failed attempts)\n"
+            + "\n".join(f"- {lesson.replace(chr(10), ' ')}" for lesson in lessons)
+        )
 
     tools = context.get("available_tools", [])
     if tools:
@@ -117,7 +123,10 @@ def format_context_as_prompt(context: dict[str, Any]) -> str:
     if skills:
         parts.append(f"## Available Skills\n{', '.join(skills)}")
 
-    return "\n\n".join(parts)
+    text = "\n\n".join(parts)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n\n[TRUNCATED]"
+    return text
 
 
 def _json_block(data: Any) -> str:

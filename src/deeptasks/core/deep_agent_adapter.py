@@ -100,11 +100,12 @@ class DeepAgentAdapter:
             result = await self._invoke_agent(model, prompt, tools, agent_config)
 
             if run_id:
+                status_suffix = " (degraded - no tool support)" if result.metadata.get("degraded") else ""
                 await self._event_store.append(
                     run_id=run_id,
                     event_type=EventType.PROGRESS.value,
                     payload={
-                        "message": "Deep Agent execution completed",
+                        "message": f"Deep Agent execution completed{status_suffix}",
                         "output_preview": (result.output or "")[:200],
                         "step_id": step_id,
                     },
@@ -163,6 +164,12 @@ class DeepAgentAdapter:
             for tc in all_configs
             if tc.name in tool_names and tc.enabled
         ]
+
+        matched_names = {tc.name for tc in all_configs if tc.name in tool_names and tc.enabled}
+        missing = set(tool_names) - matched_names
+        if missing:
+            logger.warning("Tools not found or disabled, skipping: %s", missing)
+
         return convert_tool_configs(matching)
 
     async def _invoke_agent(
@@ -175,8 +182,9 @@ class DeepAgentAdapter:
         """Invoke the LangGraph agent or fall back to direct model call."""
         started = datetime.now()
 
+        # Phase 1: Invoke agent (only ImportError triggers fallback)
         try:
-            return await self._invoke_langgraph_agent(model, prompt, tools, agent_config, started)
+            raw_result = await self._invoke_langgraph_agent(model, prompt, tools, agent_config)
         except ImportError:
             logger.info("LangGraph not available; falling back to direct model invocation")
             return await self._invoke_direct_model(model, prompt, started)
@@ -184,15 +192,30 @@ class DeepAgentAdapter:
             logger.warning("LangGraph agent failed: %s; falling back to direct model", exc)
             return await self._invoke_direct_model(model, prompt, started)
 
+        # Phase 2: Normalize result (failure here does NOT trigger fallback)
+        try:
+            return self._normalize_agent_result(raw_result, started)
+        except Exception as exc:
+            logger.error("Failed to normalize agent result: %s", exc)
+            return ExecutorResult(
+                executor_name="deep-agent",
+                success=False,
+                error=f"Agent result normalization failed: {exc}",
+                started_at=started,
+                finished_at=datetime.now(),
+            )
+
     async def _invoke_langgraph_agent(
         self,
         model: Any,
         prompt: str,
         tools: list,
         agent_config: dict[str, Any],
-        started: datetime,
-    ) -> ExecutorResult:
-        """Invoke a LangGraph create_react_agent with tools."""
+    ) -> Any:
+        """Invoke a LangGraph create_react_agent with tools.
+
+        Returns the raw result; normalization is handled by the caller.
+        """
         from langgraph.prebuilt import create_react_agent
 
         agent = create_react_agent(model, tools or [])
@@ -202,7 +225,7 @@ class DeepAgentAdapter:
             config={"recursion_limit": agent_config.get("limits", {}).get("max_steps", 50)},
         )
 
-        return self._normalize_agent_result(result, started)
+        return result
 
     async def _invoke_direct_model(
         self,
@@ -232,7 +255,12 @@ class DeepAgentAdapter:
             output=output,
             artifacts=artifacts,
             facts=facts,
-            metadata={"executor_type": "deep_agent", "invocation": "direct_model"},
+            metadata={
+                "executor_type": "deep_agent",
+                "invocation": "direct_model",
+                "degraded": True,
+                "warning": "LangGraph unavailable; executed without tool support",
+            },
             started_at=started,
             finished_at=datetime.now(),
         )
@@ -243,10 +271,10 @@ class DeepAgentAdapter:
         started: datetime,
     ) -> ExecutorResult:
         """Normalize a LangGraph agent result into ExecutorResult."""
-        output = ""
         artifacts: list[dict[str, Any]] = []
         facts: list[dict[str, Any]] = []
         metadata: dict[str, Any] = {"executor_type": "deep_agent", "invocation": "langgraph"}
+        ai_outputs: list[str] = []
 
         messages = result.get("messages", []) if isinstance(result, dict) else []
 
@@ -255,13 +283,17 @@ class DeepAgentAdapter:
             content = getattr(msg, "content", "") if hasattr(msg, "content") else str(msg)
 
             if msg_type == "ai":
-                output = content if isinstance(content, str) else str(content)
+                ai_outputs.append(content if isinstance(content, str) else str(content))
             elif msg_type == "tool":
                 artifacts.append({
                     "name": getattr(msg, "name", "tool_result"),
                     "artifact_type": "tool_output",
                     "content": content if isinstance(content, str) else str(content),
                 })
+
+        output = ai_outputs[-1] if ai_outputs else ""
+        if len(ai_outputs) > 1:
+            metadata["intermediate_outputs"] = ai_outputs[:-1]
 
         return ExecutorResult(
             executor_name="deep-agent",

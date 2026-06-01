@@ -204,6 +204,7 @@ CREATE INDEX IF NOT EXISTS idx_facts_run_id ON facts(run_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_run_id ON artifacts(run_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_step_id ON artifacts(step_id);
 CREATE INDEX IF NOT EXISTS idx_step_evaluations_step_id ON step_evaluations(step_id);
+CREATE INDEX IF NOT EXISTS idx_step_evaluations_run_id ON step_evaluations(run_id);
 """
 
 

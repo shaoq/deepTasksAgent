@@ -7,14 +7,17 @@ without depending on chat2graph.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from deeptasks.storage.database import Database
 
 logger = logging.getLogger(__name__)
 
 
 async def resolve_skill_context(
     skill_names: list[str],
-    db: Any,
+    db: Database,
 ) -> dict[str, Any]:
     """Resolve skill definitions into prompt context for Deep Agents.
 
@@ -32,7 +35,13 @@ async def resolve_skill_context(
     unsupported: list[str] = []
 
     for name in skill_names:
-        context = await service.prepare_runtime_context(name)
+        try:
+            context = await service.prepare_runtime_context(name)
+        except Exception:
+            logger.exception("Failed to resolve skill '%s'", name)
+            unsupported.append(name)
+            continue
+
         if not context.get("available"):
             unsupported.append(name)
             continue

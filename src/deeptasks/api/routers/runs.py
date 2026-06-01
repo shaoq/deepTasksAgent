@@ -1,6 +1,7 @@
 """API routes for run creation, detail, cancellation, approval, retry, and events."""
 
 import json
+import logging
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 
@@ -14,6 +15,9 @@ from deeptasks.schemas.orchestration import (
     RunCreateResponse,
     RunResponse,
 )
+from deeptasks.storage.database import Database
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/runs", tags=["runs"])
 
@@ -175,20 +179,23 @@ async def get_run_events(
     return EventListResponse(run_id=run_id, events=events)
 
 
-async def _enrich_steps_with_evaluations(
-    db: object,
-    steps: list[dict],
-) -> list[dict]:
+async def _enrich_steps_with_evaluations(db: Database, steps: list[dict]) -> list[dict]:
     """Enrich step records with evaluation and recovery metadata (7.1).
 
     Adds step_evaluation and recovery_metadata fields to each step
     without breaking existing clients.
     """
+    from deeptasks.core.step_evaluator import StepEvaluatorService
+
+    svc = StepEvaluatorService(db)
+    enriched_steps = []
+
     for step in steps:
+        step = {**step}  # shallow copy to avoid mutating input
         step_id = step.get("id", "")
 
         # Attach evaluation summary
-        step["step_evaluation"] = await _get_step_evaluation_summary(db, step_id)
+        step["step_evaluation"] = await _get_step_evaluation_summary(svc, step_id)
 
         # Attach recovery metadata
         raw_metadata = step.get("recovery_metadata", "{}")
@@ -206,17 +213,24 @@ async def _enrich_steps_with_evaluations(
             except (json.JSONDecodeError, TypeError):
                 step["task_lineage"] = []
 
-    return steps
+        enriched_steps.append(step)
+
+    return enriched_steps
 
 
-async def _get_step_evaluation_summary(db: object, step_id: str) -> dict | None:
+async def _get_step_evaluation_summary(svc: "StepEvaluatorService", step_id: str) -> dict | None:
     """Get the latest evaluation summary for a step."""
     from deeptasks.core.step_evaluator import StepEvaluatorService
 
-    svc = StepEvaluatorService(db)
-    result = await svc.get_step_evaluation(step_id)
+    try:
+        result = await svc.get_step_evaluation(step_id)
+    except Exception:
+        logger.exception("Failed to fetch evaluation for step %s", step_id)
+        return None
+
     if not result:
         return None
+
     return {
         "workflow_status": result.workflow_status.value,
         "evaluation_text": result.evaluation_text,

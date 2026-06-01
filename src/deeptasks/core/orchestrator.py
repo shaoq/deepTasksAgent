@@ -131,11 +131,15 @@ class OrchestrationService:
             executor_error=executor_error,
         )
 
-        await self._evaluator.persist_evaluation(evaluation)
-
         step = await self._get_step(run_id, step_id)
         if not step:
-            return {"evaluation": evaluation.model_dump(), "action": "unknown"}
+            logger.warning(
+                "Step %s not found in run %s before persisting evaluation",
+                step_id, run_id,
+            )
+            return {"evaluation": evaluation.model_dump(), "action": None}
+
+        await self._evaluator.persist_evaluation(evaluation)
 
         recovery = self._recovery.get_recovery_metadata(step)
         action = await self._recovery.route(evaluation, step, recovery)

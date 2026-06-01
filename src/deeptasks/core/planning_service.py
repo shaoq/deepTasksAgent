@@ -96,7 +96,7 @@ Return a JSON object with:
   - "expected_outputs": list of expected output descriptions
   - "acceptance_criteria": list of objects with "description" and "validation_method"
   - "inputs": object of named inputs the task requires (carry forward from context)
-- "dependencies": list of edges with "from_task_id" and "to_task_id"
+- "dependency_edges": list of edges with "from_task_id" and "to_task_id"
 - "assumptions": list of assumptions made
 - "risk_level": one of "none", "low", "medium", "high", "critical"
 
@@ -632,16 +632,18 @@ class PlanningService:
 
         # Validate predecessors connect to head nodes
         if original_predecessors:
-            logger.info(
-                "Replacement subgraph head nodes %s should receive outputs from predecessors %s",
+            logger.warning(
+                "Replacement subgraph head nodes %s should receive outputs from predecessors %s"
+                " — caller must rebind dependency edges",
                 head_nodes,
                 original_predecessors,
             )
 
         # Validate successors depend on tail nodes
         if original_successors:
-            logger.info(
-                "Replacement subgraph tail nodes %s should feed into successors %s",
+            logger.warning(
+                "Replacement subgraph tail nodes %s should feed into successors %s"
+                " — caller must rebind dependency edges",
                 tail_nodes,
                 original_successors,
             )

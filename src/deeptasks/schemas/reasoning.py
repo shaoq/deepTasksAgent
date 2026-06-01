@@ -4,7 +4,7 @@ Defines the four-state workflow status model, evaluator results, routing actions
 recovery metadata, and task lineage tracking used by the Deep Agents reasoning engine.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import IntEnum, StrEnum
 from typing import Any
 
@@ -26,7 +26,7 @@ class RoutingAction(StrEnum):
     CONTINUE = "continue"
     RETRY = "retry"
     BACKTRACK = "backtrack"
-    REDECOMPOSE = "recompose"
+    REDECOMPOSE = "re_decompose"
     FAIL = "fail"
 
 
@@ -79,15 +79,15 @@ class StepEvaluationResult(BaseModel):
     evidence_references: list[str] = Field(
         default_factory=list, description="References to supporting evidence"
     )
-    created_at: datetime = Field(default_factory=datetime.now)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class RecoveryMetadata(BaseModel):
     """Recovery state persisted alongside step records."""
 
-    attempt: int = Field(default=0, description="Current retry attempt number")
-    backtrack_cycle: int = Field(default=0, description="Current backtrack cycle")
-    redecompose_cycle: int = Field(default=0, description="Current re-decomposition cycle")
+    attempt: int = Field(default=0, ge=0, description="Current retry attempt number")
+    backtrack_cycle: int = Field(default=0, ge=0, description="Current backtrack cycle")
+    redecompose_cycle: int = Field(default=0, ge=0, description="Current re-decomposition cycle")
     last_workflow_status: WorkflowStatus | None = Field(
         default=None, description="Last evaluator workflow status"
     )
@@ -106,7 +106,7 @@ class TaskLineage(BaseModel):
     )
     reason: str = Field(default="re_decomposition", description="Why replacement occurred")
     cycle: int = Field(default=0, description="Re-decomposition cycle number")
-    created_at: datetime = Field(default_factory=datetime.now)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class RecoveryEvent(BaseModel):

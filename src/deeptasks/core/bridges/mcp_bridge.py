@@ -41,13 +41,13 @@ def convert_mcp_server_to_langchain(
     tools: list[BaseTool] = []
 
     if not discovered_tools:
-        placeholder = _create_placeholder_tool(server_name, server_config)
+        placeholder = _create_placeholder_tool(server_name, server_config, lc_tool)
         if placeholder:
             tools.append(placeholder)
         return tools
 
     for tool_info in discovered_tools:
-        converted = _convert_mcp_tool(server_name, tool_info)
+        converted = _convert_mcp_tool(server_name, tool_info, lc_tool)
         if converted is not None:
             tools.append(converted)
 
@@ -57,13 +57,9 @@ def convert_mcp_server_to_langchain(
 def _create_placeholder_tool(
     server_name: str,
     server_config: dict[str, Any],
+    lc_tool: Any,
 ) -> BaseTool | None:
     """Create a placeholder tool for an MCP server with no discovered tools."""
-    try:
-        from langchain_core.tools import tool as lc_tool
-    except ImportError:
-        return None
-
     safe_name = f"mcp_{server_name.replace('-', '_').replace(' ', '_')}"
     description = (
         f"MCP server '{server_name}' — tool discovery not yet performed. "
@@ -86,21 +82,25 @@ def _create_placeholder_tool(
 def _convert_mcp_tool(
     server_name: str,
     tool_info: dict[str, Any],
+    lc_tool: Any,
 ) -> BaseTool | None:
     """Convert a single MCP tool capability into a LangChain tool."""
-    try:
-        from langchain_core.tools import tool as lc_tool
-    except ImportError:
+    tool_name = tool_info.get("name")
+    if not tool_name:
+        logger.warning("MCP tool from '%s' has no name; skipping", server_name)
         return None
 
-    tool_name = tool_info.get("name", "unknown")
     safe_name = f"mcp_{server_name.replace('-', '_')}_{tool_name.replace('-', '_')}"
     description = tool_info.get("description", f"MCP tool '{tool_name}' from '{server_name}'")
 
     @lc_tool(safe_name)
     def mcp_tool(query: str) -> str:
         """Dynamic MCP tool stub."""
-        return (
+        logger.warning(
+            "MCP tool '%s' from server '%s' invoked but runtime not yet supported",
+            tool_name, server_name,
+        )
+        raise NotImplementedError(
             f"MCP tool '{tool_name}' from server '{server_name}' "
             "requires MCP runtime invocation which is not yet supported."
         )

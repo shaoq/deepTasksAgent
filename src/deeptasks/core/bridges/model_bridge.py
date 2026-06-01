@@ -62,14 +62,24 @@ async def resolve_langchain_model(
         provider = await service.get_default_for_role(role)
 
     if not provider:
+        raise ModelBridgeError(f"No provider assigned for role '{role.value}'")
+    if not provider.enabled:
         raise ModelBridgeError(
-            f"No enabled provider found for role '{role.value}'"
+            f"Provider '{provider.id}' assigned to role '{role.value}' is disabled"
         )
 
-    if not provider.enabled:
-        raise ModelBridgeError(f"Provider '{provider.id}' is disabled")
+    if not provider.api_key_env:
+        raise ModelBridgeError(
+            f"Provider '{provider.id}' has no API key environment variable configured"
+        )
 
     api_key = resolve_secret(f"${{{provider.api_key_env}}}")
+
+    if not api_key:
+        raise ModelBridgeError(
+            f"API key for provider '{provider.id}' resolved to an empty value "
+            f"(env var: {provider.api_key_env})"
+        )
 
     if provider.provider_type == ProviderType.OPENAI_COMPATIBLE:
         return ChatOpenAI(
@@ -92,19 +102,11 @@ async def resolve_langchain_model(
                 max_retries=provider.max_retries,
                 timeout=provider.timeout_seconds,
             )
-        except ImportError:
-            logger.warning(
-                "langchain-anthropic not installed; falling back to "
-                "OpenAI-compatible endpoint for Anthropic provider"
-            )
-            return ChatOpenAI(
-                model=provider.default_model,
-                api_key=api_key,
-                base_url=provider.base_url or "https://api.anthropic.com/v1",
-                temperature=0.3,
-                max_retries=provider.max_retries,
-                request_timeout=provider.timeout_seconds,
-            )
+        except ImportError as anthropic_exc:
+            raise ModelBridgeError(
+                "langchain-anthropic is required for Anthropic providers. "
+                "Install it with: pip install langchain-anthropic"
+            ) from anthropic_exc
 
     raise ModelBridgeError(
         f"Unsupported provider type: {provider.provider_type}"

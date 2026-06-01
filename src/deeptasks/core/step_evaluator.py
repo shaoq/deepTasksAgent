@@ -9,7 +9,7 @@ lesson, and routing recommendation.
 import json
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from deeptasks.integrations.factory import ModelProviderFactory
@@ -61,6 +61,7 @@ class StepEvaluatorService:
     def __init__(self, db: Database, evaluation_enabled: bool = True) -> None:
         self._db = db
         self._evaluation_enabled = evaluation_enabled
+        self._model_factory: ModelProviderFactory | None = None
 
     async def evaluate_step(
         self,
@@ -108,8 +109,9 @@ class StepEvaluatorService:
 
         # Try model-backed evaluation
         try:
-            factory = ModelProviderFactory(self._db)
-            model = await factory.get_default_model(ProviderRole.EVALUATION)
+            if self._model_factory is None:
+                self._model_factory = ModelProviderFactory(self._db)
+            model = await self._model_factory.get_default_model(ProviderRole.EVALUATION)
             return await self._model_evaluate(
                 model, step_id, run_id, task_description,
                 inputs=inputs, upstream_outputs=upstream_outputs,
@@ -137,7 +139,7 @@ class StepEvaluatorService:
             The ID of the persisted record.
         """
         record_id = str(uuid.uuid4())
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
 
         lesson = result.lesson
         lesson_summary = lesson.summary if lesson else ""
@@ -223,9 +225,9 @@ class StepEvaluatorService:
 
         error_msg = executor_error or "Unknown error"
         # Classify by error patterns
-        if any(term in error_msg.lower() for term in ("timeout", "connection", "rate limit", "api")):
+        if any(term in error_msg.lower() for term in ("timeout", "connection", "rate limit", "api error", "server error", "permission denied", "auth", "503", "500", "socket")):
             workflow_status = WorkflowStatus.EXECUTION_ERROR
-        elif any(term in error_msg.lower() for term in ("input", "data", "missing", "invalid")):
+        elif any(term in error_msg.lower() for term in ("missing input", "invalid input", "input data", "no input", "empty input", "upstream error", "predecessor failed")):
             workflow_status = WorkflowStatus.INPUT_DATA_ERROR
         else:
             workflow_status = WorkflowStatus.EXECUTION_ERROR
@@ -276,25 +278,29 @@ class StepEvaluatorService:
 
     def _build_evaluation_context(self, task_description: str, **kwargs: Any) -> str:
         """Build the evaluation context prompt."""
+
+        def _truncate(value: str, limit: int = 3000) -> str:
+            return value if len(value) <= limit else value[:limit] + "...[truncated]"
+
         parts = [f"## Task\n{task_description}"]
 
         if kwargs.get("inputs"):
-            parts.append(f"## Inputs\n{json.dumps(kwargs['inputs'], default=str)}")
+            parts.append(f"## Inputs\n{_truncate(json.dumps(kwargs['inputs'], default=str))}")
         if kwargs.get("upstream_outputs"):
-            parts.append(f"## Upstream Outputs\n{json.dumps(kwargs['upstream_outputs'], default=str)}")
+            parts.append(f"## Upstream Outputs\n{_truncate(json.dumps(kwargs['upstream_outputs'], default=str))}")
         if kwargs.get("upstream_facts"):
-            parts.append(f"## Upstream Facts\n{json.dumps(kwargs['upstream_facts'], default=str)}")
+            parts.append(f"## Upstream Facts\n{_truncate(json.dumps(kwargs['upstream_facts'], default=str))}")
         if kwargs.get("acceptance_criteria"):
-            parts.append(f"## Acceptance Criteria\n{json.dumps(kwargs['acceptance_criteria'], default=str)}")
+            parts.append(f"## Acceptance Criteria\n{_truncate(json.dumps(kwargs['acceptance_criteria'], default=str))}")
         if kwargs.get("executor_success") is not None:
             parts.append(f"## Executor Success: {kwargs['executor_success']}")
         if kwargs.get("executor_error"):
             parts.append(f"## Executor Error\n{kwargs['executor_error']}")
         if kwargs.get("step_output"):
             output_str = str(kwargs['step_output'])
-            parts.append(f"## Step Output\n{output_str[:3000]}")
+            parts.append(f"## Step Output\n{_truncate(output_str)}")
         if kwargs.get("tool_errors"):
-            parts.append(f"## Tool Errors\n{json.dumps(kwargs['tool_errors'])}")
+            parts.append(f"## Tool Errors\n{_truncate(json.dumps(kwargs['tool_errors']))}")
 
         return "\n\n".join(parts)
 
@@ -305,12 +311,13 @@ class StepEvaluatorService:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
+            logger.warning("Failed to parse model evaluation response as JSON: %s", raw[:200])
             return StepEvaluationResult(
                 step_id=step_id,
                 run_id=run_id,
-                workflow_status=WorkflowStatus.SUCCESS,
+                workflow_status=WorkflowStatus.EXECUTION_ERROR,
                 evaluation_text="Failed to parse model evaluation response",
-                recommended_action=RoutingAction.CONTINUE,
+                recommended_action=RoutingAction.RETRY,
                 confidence=0.3,
             )
 
@@ -347,6 +354,9 @@ class StepEvaluatorService:
             except ValueError:
                 pass
 
+        raw_confidence = data.get("confidence", 0.8)
+        confidence = max(0.0, min(1.0, float(raw_confidence)))
+
         return StepEvaluationResult(
             step_id=step_id,
             run_id=run_id,
@@ -354,7 +364,7 @@ class StepEvaluatorService:
             evaluation_text=data.get("evaluation_text", ""),
             lesson=lesson,
             recommended_action=recommended_action,
-            confidence=data.get("confidence", 0.8),
+            confidence=confidence,
             evidence_references=data.get("evidence_references", []),
         )
 

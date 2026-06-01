@@ -7,7 +7,7 @@ bounded recovery actions: continue, retry, backtrack, re-decompose, or fail.
 import json
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from deeptasks.schemas.enums import EventType, StepStatus, TaskStatus
@@ -76,6 +76,10 @@ class RecoveryRouter:
         if status == WorkflowStatus.JOB_TOO_COMPLICATED_ERROR:
             return await self._route_too_complicated(evaluation, step, recovery)
 
+        logger.warning(
+            "Unrecognised workflow_status=%s for step=%s, routing to FAIL",
+            status, step.get("id", "?"),
+        )
         return RoutingAction.FAIL
 
     async def _route_success(
@@ -84,7 +88,7 @@ class RecoveryRouter:
         step: dict[str, Any],
     ) -> RoutingAction:
         """Route SUCCESS to normal completion."""
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         step_id = step.get("id", "")
         run_id = step.get("run_id", "")
         task_id = step.get("task_id", "")
@@ -94,10 +98,19 @@ class RecoveryRouter:
             (StepStatus.COMPLETED.value, now, step_id),
         )
         if task_id:
-            await self._db.conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-                (TaskStatus.COMPLETED.value, now, task_id),
+            # Check if all steps for this task are complete
+            cursor = await self._db.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM steps"
+                " WHERE task_id = ? AND status NOT IN (?, ?)",
+                (task_id, StepStatus.COMPLETED.value, StepStatus.CANCELLED.value),
             )
+            row = await cursor.fetchone()
+            incomplete = dict(row)["cnt"] if row else 0
+            if incomplete == 0:
+                await self._db.conn.execute(
+                    "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                    (TaskStatus.COMPLETED.value, now, task_id),
+                )
 
         await self._emit_recovery_event(
             run_id, WorkflowStatus.SUCCESS, RoutingAction.CONTINUE,
@@ -119,7 +132,7 @@ class RecoveryRouter:
 
         if recovery.attempt < self._max_retries:
             # Retry the same step
-            now = datetime.now().isoformat()
+            now = datetime.now(timezone.utc).isoformat()
             new_attempt = recovery.attempt + 1
             lesson = evaluation.lesson.summary if evaluation.lesson else ""
 
@@ -145,7 +158,7 @@ class RecoveryRouter:
             return RoutingAction.RETRY
 
         # Exhausted: mark as failed
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         lesson = evaluation.lesson.summary if evaluation.lesson else "Max retries exhausted"
 
         await self._db.conn.execute(
@@ -207,7 +220,7 @@ class RecoveryRouter:
             return RoutingAction.BACKTRACK
 
         # Exhausted: downgrade to execution failure
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         lesson = (
             f"Input backtrack limit exhausted: "
             f"{evaluation.lesson.summary if evaluation.lesson else ''}"
@@ -276,7 +289,7 @@ class RecoveryRouter:
             return RoutingAction.REDECOMPOSE
 
         # Exhausted: mark as failed
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         lesson = (
             f"Re-decomposition limit exhausted: "
             f"{evaluation.lesson.summary if evaluation.lesson else ''}"
@@ -309,24 +322,30 @@ class RecoveryRouter:
     ) -> None:
         """Reset upstream and current steps for backtracking."""
         steps_to_reset = [*upstream_step_ids, current_step_id]
-        now = datetime.now().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
 
-        for step_id in steps_to_reset:
-            await self._db.conn.execute(
-                "UPDATE steps SET status = ?, finished_at = ?, error = ? WHERE id = ?",
-                (StepStatus.PENDING.value, None, f"Backtrack: {lesson}", step_id),
-            )
+        if not steps_to_reset:
+            return
 
-        # Reset tasks for the backtracked steps
-        for step_id in upstream_step_ids:
+        placeholders = ",".join("?" for _ in steps_to_reset)
+        await self._db.conn.execute(
+            f"UPDATE steps SET status = ?, finished_at = ?, error = ? WHERE id IN ({placeholders})",
+            (StepStatus.PENDING.value, None, f"Backtrack: {lesson}", *steps_to_reset),
+        )
+
+        if upstream_step_ids:
+            upstream_placeholders = ",".join("?" for _ in upstream_step_ids)
             cursor = await self._db.conn.execute(
-                "SELECT task_id FROM steps WHERE id = ?", (step_id,)
+                f"SELECT DISTINCT task_id FROM steps WHERE id IN ({upstream_placeholders}) AND task_id IS NOT NULL",
+                upstream_step_ids,
             )
-            row = await cursor.fetchone()
-            if row and row["task_id"]:
+            task_rows = await cursor.fetchall()
+            task_ids = [dict(r)["task_id"] for r in task_rows if dict(r)["task_id"]]
+            if task_ids:
+                task_placeholders = ",".join("?" for _ in task_ids)
                 await self._db.conn.execute(
-                    "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-                    (TaskStatus.PENDING.value, now, row["task_id"]),
+                    f"UPDATE tasks SET status = ?, updated_at = ? WHERE id IN ({task_placeholders})",
+                    (TaskStatus.PENDING.value, now, *task_ids),
                 )
 
     async def _update_recovery_metadata(
@@ -351,9 +370,18 @@ class RecoveryRouter:
             reason=reason,
             cycle=cycle,
         )
+        # Read existing lineage
+        cursor = await self._db.conn.execute(
+            "SELECT task_lineage FROM steps WHERE task_id = ? AND run_id = ? LIMIT 1",
+            (original_task_id, run_id),
+        )
+        row = await cursor.fetchone()
+        existing = json.loads(dict(row)["task_lineage"]) if row and dict(row).get("task_lineage") else []
+        existing.append(lineage.model_dump())
+
         await self._db.conn.execute(
             "UPDATE steps SET task_lineage = ? WHERE task_id = ? AND run_id = ?",
-            (json.dumps([lineage.model_dump()]), original_task_id, run_id),
+            (json.dumps(existing), original_task_id, run_id),
         )
 
     async def _emit_recovery_event(

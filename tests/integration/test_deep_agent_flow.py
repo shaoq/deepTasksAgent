@@ -52,7 +52,9 @@ class TestDeepAgentStepIntegration:
         # 1. Evaluate the step
         evaluator = StepEvaluatorService(mock_db, evaluation_enabled=True)
 
-        # Mock model provider to return SUCCESS
+        # Mock model provider to return SUCCESS — also pre-set the factory
+        # so the lazy-init doesn't try to query the mock db for providers.
+        evaluator._model_factory = AsyncMock()
         with patch.object(evaluator, "_model_evaluate", new_callable=AsyncMock) as mock_eval:
             mock_eval.return_value = StepEvaluationResult(
                 step_id=step_id,
@@ -83,6 +85,17 @@ class TestDeepAgentStepIntegration:
         router = RecoveryRouter(mock_db, max_retries=3)
         mock_db.conn.execute = AsyncMock()
         mock_db.conn.commit = AsyncMock()
+
+        # Mock the incomplete-steps count cursor (multi-step task check)
+        count_cursor = AsyncMock()
+        count_cursor.fetchone = AsyncMock(return_value={"cnt": 0})
+        # side_effect: [UPDATE step, SELECT COUNT, UPDATE task, INSERT event]
+        mock_db.conn.execute.side_effect = [
+            AsyncMock(),       # UPDATE steps SET status
+            count_cursor,      # SELECT COUNT(*) for incomplete steps
+            AsyncMock(),       # UPDATE tasks SET status
+            AsyncMock(),       # INSERT INTO events (_emit_recovery_event)
+        ]
 
         step = {
             "id": step_id,
